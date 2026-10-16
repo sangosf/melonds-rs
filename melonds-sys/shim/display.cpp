@@ -144,7 +144,8 @@ void release()
 }
 
 // Both output layers of the frame just drawn, into one image: top screen
-// on the left, rows flipped from OpenGL's bottom-up order.
+// on the left. The renderer keeps row 0 at the top of the screen (its
+// frontend samples it that way), so rows come out in display order.
 void read_back(MdsNds* w, MdsDisplay& d)
 {
     Renderer* shadow = w->nds->GPU.GetShadowRenderer();
@@ -172,7 +173,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
         glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, d.row.data());
         for (uint32_t y = 0; y < sh; y++)
         {
-            const uint8_t* src = &d.row[size_t(sh - 1 - y) * sw * 4];
+            const uint8_t* src = &d.row[size_t(y) * sw * 4];
             uint8_t* dst = &d.frame[(size_t(y) * d.width + layer * sw) * 4];
             memcpy(dst, src, size_t(sw) * 4);
             for (uint32_t x = 0; x < sw; x++)
