@@ -1,8 +1,11 @@
-// The display renderer: melonDS's OpenGL renderer (classic or compute)
-// drawing a console's picture at a higher internal resolution, as the
-// GPU's display-only shadow (GPU::SetShadowRenderer). The software
-// renderer stays the console's own; this one only ever produces pixels
-// for a host to show, so nothing chosen here can change the emulation.
+// The display renderer: melonDS 1.1's OpenGL renderers (classic or
+// compute, shim/v11) drawing a console's picture at a higher internal
+// resolution, as the GPU's display-only shadow (GPU::SetShadowRenderer).
+// As in melonDS 1.1, the 2D engines are drawn by its software 2D renderer
+// in accelerated mode, the 3D scene by its OpenGL 3D renderer, and its
+// compositor puts them together. The software renderer stays the
+// console's own; this one only ever produces pixels for a host to show,
+// so nothing chosen here can change the emulation.
 //
 // Each console that uses it owns an OpenGL context on a hidden window.
 // The context is made current around RunFrame on whichever thread runs
@@ -25,10 +28,112 @@
 #ifdef MDS_DISPLAY_GL
 #include <windows.h>
 
-#include "GPU_OpenGL.h"
+#include "v11/GPU2D_Soft.h"
+#include "v11/GPU3D_Compute.h"
+#include "v11/GPU3D_OpenGL.h"
 #include "frontend/glad/glad_wgl.h"
 
 using namespace melonDS;
+
+namespace
+{
+
+// melonDS 1.1's display pipeline on the fork's GPU: each call the GPU makes
+// into its shadow is the 1.1 GPU's call into its renderers at the same
+// point of the frame (1.1's src/GPU.cpp).
+class V11Display : public Renderer
+{
+public:
+    V11Display(melonDS::GPU& gpu, std::unique_ptr<v11::Renderer3D>&& r3d)
+        : Renderer(gpu), R3D(std::move(r3d)), Soft(gpu), UnitA(0, gpu), UnitB(1, gpu)
+    {
+        for (auto& buf : Out.Framebuffer)
+            for (auto& fb : buf)
+            {
+                fb = std::make_unique<u32[]>(kFbSize);
+                std::fill_n(fb.get(), kFbSize, 0xFFFFFFFF);
+            }
+        Soft.Current3D = R3D.get();
+    }
+
+    v11::Renderer3D& R3D_() { return *R3D; }
+    const v11::Frames& Frames() const { return Out; }
+
+    bool Init() override { return true; }
+    void Reset() override { R3D->Reset(GPU); }
+    void Stop() override { R3D->Stop(Out); }
+    void SetRenderSettings(RendererSettings&) override {}
+
+    void DrawScanline(u32 line) override
+    {
+        // 1.1's AssignFramebuffers: the engine POWCNT1 puts on top draws
+        // into framebuffer 0.
+        const int back = Out.FrontBuffer ^ 1;
+        if (GPU.ScreenSwap)
+            Soft.SetFramebuffer(Out.Framebuffer[back][0].get(), Out.Framebuffer[back][1].get());
+        else
+            Soft.SetFramebuffer(Out.Framebuffer[back][1].get(), Out.Framebuffer[back][0].get());
+        Sync();
+        Soft.DrawScanline(line, &UnitA);
+        Soft.DrawScanline(line, &UnitB);
+    }
+
+    void DrawSprites(u32 line) override
+    {
+        Sync();
+        Soft.DrawSprites(line, &UnitA);
+        Soft.DrawSprites(line, &UnitB);
+    }
+
+    void Start3DRendering() override { R3D->RenderFrame(GPU); }
+    void Finish3DRendering() override { R3D->VCount144(GPU); }
+    void Restart3DRendering() override { R3D->RestartFrame(GPU); }
+
+    void VBlank() override
+    {
+        // The frame's 2D is all drawn: put it together with the 3D.
+        R3D->Blit(Out);
+    }
+
+    void VBlankEnd() override
+    {
+        Sync();
+        Soft.VBlankEnd(&UnitA, &UnitB);
+        UnitA.VBlankEnd();
+        UnitB.VBlankEnd();
+    }
+
+    void AllocCapture(u32, u32, u32) override {}
+    void SyncVRAMCapture(u32, u32, u32, bool) override {}
+
+    bool GetFramebuffers(void** top, void** bottom) override
+    {
+        *top = nullptr;
+        *bottom = nullptr;
+        return false;
+    }
+
+    void SwapBuffers() override { Out.FrontBuffer ^= 1; }
+
+    bool NeedsShaderCompile() override { return R3D->NeedsShaderCompile(); }
+    void ShaderCompileStep(int& current, int& count) override { R3D->ShaderCompileStep(current, count); }
+
+private:
+    static constexpr size_t kFbSize = (256*3 + 1) * 192;
+
+    void Sync()
+    {
+        UnitA.Sync(GPU.GPU2D_A);
+        UnitB.Sync(GPU.GPU2D_B);
+    }
+
+    std::unique_ptr<v11::Renderer3D> R3D;
+    v11::GPU2D::SoftRenderer Soft;
+    v11::GPU2D::Unit UnitA, UnitB;
+    v11::Frames Out;
+};
+
+}
 
 struct MdsDisplay
 {
@@ -38,6 +143,7 @@ struct MdsDisplay
     // 1 classic, 2 compute.
     int kind = 0;
     int scale = 1;
+    V11Display* renderer = nullptr;
     GLuint fbo = 0;
     // The readback ring: each displayed frame is copied into a pixel
     // buffer without waiting for the GPU, and collected once its fence
@@ -156,9 +262,9 @@ void release()
     wglMakeCurrent(nullptr, nullptr);
 }
 
-// A finished readback, into the display frame: both layers side by
-// side, top screen on the left. The renderer keeps row 0 at the top of
-// the screen (its frontend samples it that way), so rows are in order.
+// A finished readback, into the display frame: both screens side by
+// side, top screen on the left. The compositor keeps row 0 at the top of
+// the screen (1.1's frontend samples it that way), so rows are in order.
 void collect(MdsDisplay& d, int slot)
 {
     const uint32_t scale = d.pbo_scale[slot];
@@ -189,15 +295,17 @@ void collect(MdsDisplay& d, int slot)
 // runs a frame behind the emulation, as it does in melonDS's own window.
 void read_back(MdsNds* w, MdsDisplay& d)
 {
-    Renderer* shadow = w->nds->GPU.GetShadowRenderer();
-    if (!shadow)
+    if (!d.renderer)
         return;
-    void* top = nullptr;
-    void* bottom = nullptr;
-    shadow->GetFramebuffers(&top, &bottom);
-    if (!top)
+    // The compositor's output for the frame just finished: 256 x (384+2)
+    // at the scale, top screen first, then a 2-line gap, then the bottom.
+    d.renderer->R3D_().BindOutputTexture(d.renderer->Frames().FrontBuffer);
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    GLuint tex = GLuint(bound);
+    if (!tex)
         return;
-    GLuint tex = *static_cast<GLuint*>(top);
     const uint32_t sw = 256 * d.scale, sh = 192 * d.scale;
     const size_t size = size_t(sw) * sh * 4 * 2;
 
@@ -226,12 +334,13 @@ void read_back(MdsNds* w, MdsDisplay& d)
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    for (uint32_t layer = 0; layer < 2; layer++)
-    {
-        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0, layer);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, reinterpret_cast<void*>(size_t(layer) * sw * sh * 4));
-    }
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    // The compositor writes 1.1's framebuffer byte order (BGRA, which its
+    // frontend uploads and samples as is): read it back swapped into RGBA.
+    for (uint32_t screen = 0; screen < 2; screen++)
+        glReadPixels(0, screen * (192 + 2) * d.scale, sw, sh, GL_BGRA, GL_UNSIGNED_BYTE,
+                     reinterpret_cast<void*>(size_t(screen) * sw * sh * 4));
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     d.fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -279,6 +388,7 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
             if (current(*w->display))
             {
                 w->nds->GPU.SetShadowRenderer(nullptr);
+                w->display->renderer = nullptr;
                 release_gl_objects(*w->display);
                 release();
             }
@@ -302,34 +412,38 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
     MdsDisplay& d = *w->display;
     if (!current(d))
         return 0;
-    RendererSettings settings {};
-    settings.ScaleFactor = scale;
-    settings.Threaded = false;
-    settings.HiresCoordinates = hires_coordinates != 0;
-    settings.BetterPolygons = better_polygons != 0;
-    if (d.kind != kind || !w->nds->GPU.GetShadowRenderer())
+    if (d.kind != kind || !d.renderer)
     {
         w->nds->GPU.SetShadowRenderer(nullptr);
-        auto renderer = std::make_unique<GLRenderer>(*w->nds, kind == 2);
-        renderer->ShadowMode = true;
-        if (!renderer->Init())
+        d.renderer = nullptr;
+        std::unique_ptr<v11::Renderer3D> r3d;
+        if (kind == 2)
+            r3d = v11::ComputeRenderer::New();
+        else
+            r3d = v11::GLRenderer::New();
+        if (!r3d)
         {
             release();
             return 0;
         }
+        auto renderer = std::make_unique<V11Display>(w->nds->GPU, std::move(r3d));
         renderer->Reset();
+        d.renderer = renderer.get();
         w->nds->GPU.SetShadowRenderer(std::move(renderer));
         d.kind = kind;
     }
-    // New settings, then whatever shaders they need, all of them now: the
-    // compute renderer's depend on the scale and the coordinate mode, and
-    // one drawing with some not yet built shows black 3D and garbage.
-    Renderer* shadow = w->nds->GPU.GetShadowRenderer();
-    shadow->SetRenderSettings(settings);
-    while (shadow->NeedsShaderCompile())
+    // New settings, then whatever shaders they need, all of them now (1.1's
+    // frontend compiles them before running the next frame): the compute
+    // renderer's depend on the scale and the coordinate mode.
+    v11::Renderer3D& r3d = d.renderer->R3D_();
+    if (kind == 2)
+        static_cast<v11::ComputeRenderer&>(r3d).SetRenderSettings(scale, hires_coordinates != 0);
+    else
+        static_cast<v11::GLRenderer&>(r3d).SetRenderSettings(better_polygons != 0, scale);
+    while (r3d.NeedsShaderCompile())
     {
         int current_step = 0, count = 0;
-        shadow->ShaderCompileStep(current_step, count);
+        r3d.ShaderCompileStep(current_step, count);
     }
     w->nds->GPU.ShadowMissedFrame = true;
     d.scale = scale;
@@ -340,7 +454,7 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
 
 int mds_display_begin(MdsNds* w)
 {
-    return w->display && w->nds->GPU.GetShadowRenderer() && current(*w->display) ? 1 : 0;
+    return w->display && w->display->renderer && current(*w->display) ? 1 : 0;
 }
 
 void mds_display_end(MdsNds* w)

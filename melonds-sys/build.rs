@@ -426,6 +426,20 @@ fn compile_shim(
     // PUBLIC on `core` too: the GPU's renderer classes differ with it.
     if opengl() {
         shim.define("OGLRENDERER_ENABLED", None);
+        // melonDS 1.1's display renderer code (namespace melonDS::v11).
+        let v11 = manifest_dir.join("shim").join("v11");
+        for f in [
+            "GPU2D_Soft.cpp",
+            "GPU3D_OpenGL.cpp",
+            "GPU3D_Compute.cpp",
+            "GPU3D_Texcache.cpp",
+            "GPU3D_TexcacheOpenGL.cpp",
+            "GPU_OpenGL.cpp",
+            "Unit.cpp",
+        ] {
+            shim.file(v11.join(f));
+        }
+        println!("cargo:rerun-if-changed=shim/v11");
     }
     if let Some(clang) = clang {
         // cc would otherwise reach for `cl.exe` on this target. Pinning
