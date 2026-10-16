@@ -92,6 +92,18 @@ void mds_set_displayed_screens(MdsNds* nds, uint8_t screens);
 // nulls both on failure (no frame rendered yet).
 int mds_framebuffers(MdsNds* nds, const uint32_t** top, const uint32_t** bottom);
 
+// The display renderer (display.cpp): melonDS's OpenGL renderer drawing
+// this console's picture at a higher resolution, display-only — nothing
+// it does reaches the emulation. kind 0 turns it off (the software
+// renderer's frames are all there is), 1 is OpenGL classic, 2 compute.
+// scale is the internal resolution, 1 to 16. Returns 0 where it can't be
+// had (no OpenGL renderer in this build, no OpenGL 3.2 / 4.3 driver).
+int mds_set_display_renderer(MdsNds* nds, int kind, int scale, int hires_coordinates, int better_polygons);
+// The display renderer's last frame: RGBA8, both screens side by side
+// (top on the left), 512*scale x 192*scale. Null before its first frame.
+// Valid until the next mds_run_frame.
+const uint8_t* mds_display_frame(MdsNds* nds, uint32_t* width, uint32_t* height);
+
 // Drain up to max_frames stereo sample pairs into out (interleaved L/R,
 // so out must hold 2*max_frames i16). Returns pairs written.
 int mds_audio_read(MdsNds* nds, int16_t* out, int max_frames);

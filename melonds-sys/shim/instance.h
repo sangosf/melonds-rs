@@ -15,6 +15,8 @@
 #include "ConsoleMemory.h"
 #include "NDS.h"
 
+struct MdsDisplay;
+
 // One emulated DS. The core carries a pointer to this through every
 // Platform call it makes as `userdata`, which is how a process-global
 // hook table reaches the one host that asked for the call.
@@ -26,6 +28,8 @@ struct MdsNds
     melonDS::NDS* nds = nullptr;
     // The embedder's pointer for this instance, handed to every hook.
     void* userdata = nullptr;
+    // The display renderer, when one is on (display.cpp).
+    MdsDisplay* display = nullptr;
 };
 
 // The host hooks, installed once by mds_set_host_vtable.

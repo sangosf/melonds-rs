@@ -25,7 +25,13 @@ use std::process::Command;
 
 /// The embedder's two halves: the C ABI the Rust side calls, and the
 /// Platform:: implementation melonDS resolves at link time.
-const SHIM_SOURCES: [&str; 2] = ["shim.cpp", "platform.cpp"];
+const SHIM_SOURCES: [&str; 3] = ["shim.cpp", "platform.cpp", "display.cpp"];
+
+/// Whether this target builds melonDS's OpenGL renderer, for the display
+/// renderer (shim/display.cpp): Windows, where the shim makes its context.
+fn opengl() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -65,7 +71,7 @@ fn main() {
     // The compiler that builds the core also builds the shim: they share
     // NDS.h, and an ABI split across that header is not a link error but
     // a silent layout disagreement.
-    let clang = (target_os == "windows").then(windows_clang);
+    let clang = (target_os == "windows" && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")).then(windows_clang);
 
     // Every object in the link has to agree on the C runtime, rustc's
     // included. rustc takes the dynamic UCRT unless the crt-static
@@ -288,7 +294,7 @@ fn build_core_unix(melonds_dir: &Path, jit: bool) -> PathBuf {
     cmake::Config::new(melonds_dir)
         .profile("Release")
         .define("BUILD_QT_SDL", "OFF")
-        .define("ENABLE_OGLRENDERER", "OFF")
+        .define("ENABLE_OGLRENDERER", if opengl() { "ON" } else { "OFF" })
         .define("ENABLE_GDBSTUB", "OFF")
         .define("ENABLE_JIT", if jit { "ON" } else { "OFF" })
         .define("ENABLE_LTO_RELEASE", "OFF")
@@ -358,7 +364,7 @@ fn build_core_windows(
             .arg("-DCMAKE_C_FLAGS=-g")
             .arg("-DCMAKE_CXX_FLAGS=-g")
             .arg("-DBUILD_QT_SDL=OFF")
-            .arg("-DENABLE_OGLRENDERER=OFF")
+            .arg(if opengl() { "-DENABLE_OGLRENDERER=ON" } else { "-DENABLE_OGLRENDERER=OFF" })
             .arg("-DENABLE_GDBSTUB=OFF")
             .arg(if jit { "-DENABLE_JIT=ON" } else { "-DENABLE_JIT=OFF" })
             .arg("-DENABLE_LTO=OFF")
@@ -417,6 +423,10 @@ fn compile_shim(
     if jit {
         shim.define("JIT_ENABLED", None);
     }
+    // PUBLIC on `core` too: the GPU's renderer classes differ with it.
+    if opengl() {
+        shim.define("OGLRENDERER_ENABLED", None);
+    }
     if let Some(clang) = clang {
         // cc would otherwise reach for `cl.exe` on this target. Pinning
         // the compiler also picks the GNU-driver flag syntax (cc reads
@@ -436,6 +446,20 @@ fn compile_shim(
     // the shim archive must precede the core's for single-pass linkers,
     // so this comes first.
     shim.compile("melonds_shim");
+
+    // The OpenGL loader melonDS's renderer calls through: the frontend's
+    // to provide, so the display renderer's here.
+    if opengl() {
+        let glad = melonds_dir.join("src").join("frontend").join("glad");
+        let mut c = cc::Build::new();
+        c.files([glad.join("glad.c"), glad.join("glad_wgl.c")]).include(&glad);
+        if let Some(clang) = clang {
+            c.compiler(&clang.cc)
+                .archiver(&clang.lib)
+                .flag(if crt_static { "-fms-runtime-lib=static" } else { "-fms-runtime-lib=dll" });
+        }
+        c.compile("melonds_glad");
+    }
 }
 
 fn emit_link_directives(build_dir: &Path, target_os: &str) {
@@ -451,7 +475,9 @@ fn emit_link_directives(build_dir: &Path, target_os: &str) {
         // `onecore` is the Windows 8 memory-mapping set the JIT's
         // fastmem arena needs; `bcrypt` backs the RNG.
         "windows" => {
-            for lib in ["onecore", "ole32", "comctl32", "ws2_32", "wsock32", "bcrypt"] {
+            for lib in [
+                "onecore", "ole32", "comctl32", "ws2_32", "wsock32", "bcrypt", "opengl32", "gdi32", "user32",
+            ] {
                 println!("cargo:rustc-link-lib=dylib={lib}");
             }
         }

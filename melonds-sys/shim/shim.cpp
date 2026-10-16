@@ -83,8 +83,15 @@ MdsNds* mds_nds_new(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, u
     return wrapper.release();
 }
 
+// display.cpp's side of a frame and a console's end.
+int mds_display_begin(MdsNds* w);
+void mds_display_end(MdsNds* w);
+void mds_display_free(MdsNds* w);
+
 void mds_nds_free(MdsNds* w)
 {
+    // The display renderer's GL objects go with its context current.
+    mds_display_free(w);
     // ConsoleMemory takes the console with it, in the right order.
     delete w;
 }
@@ -103,7 +110,12 @@ void mds_boot(MdsNds* w)
 
 uint32_t mds_run_frame(MdsNds* w)
 {
-    return w->nds->RunFrame();
+    // With a display renderer, its context is current for the frame.
+    bool display = mds_display_begin(w) != 0;
+    uint32_t lines = w->nds->RunFrame();
+    if (display)
+        mds_display_end(w);
+    return lines;
 }
 
 void mds_set_keys(MdsNds* w, uint32_t keys)

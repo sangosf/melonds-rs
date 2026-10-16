@@ -329,6 +329,42 @@ pub struct StateGen {
 /// read as another's.
 static STATE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Which renderer draws a console's picture for display
+/// ([`Nds::set_display_renderer`]), as melonDS offers them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DisplayRendererKind {
+    /// The software renderer's own frames, at native resolution.
+    #[default]
+    Software,
+    /// OpenGL (classic).
+    OpenGl,
+    /// OpenGL (compute shader).
+    OpenGlCompute,
+}
+
+/// A display renderer and its melonDS settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DisplayRenderer {
+    pub kind: DisplayRendererKind,
+    /// Internal resolution, 1 to 16 times native.
+    pub scale: u8,
+    /// Compute renderer: "use high resolution coordinates".
+    pub hires_coordinates: bool,
+    /// Classic renderer: "improved polygon splitting".
+    pub better_polygons: bool,
+}
+
+impl Default for DisplayRenderer {
+    fn default() -> Self {
+        Self {
+            kind: DisplayRendererKind::Software,
+            scale: 1,
+            hires_coordinates: true,
+            better_polygons: false,
+        }
+    }
+}
+
 /// One emulated DS.
 pub struct Nds {
     ptr: *mut melonds_sys::MdsNds,
@@ -736,6 +772,46 @@ impl Nds {
     /// that is most of the 2D renderer's work.
     pub fn set_displayed_screens(&mut self, screens: u8) {
         unsafe { melonds_sys::mds_set_displayed_screens(self.ptr, screens) }
+    }
+
+    /// Draw this console's picture with melonDS's OpenGL renderer at a
+    /// higher internal resolution as well, display-only: the software
+    /// renderer stays the console's own, and nothing the display renderer
+    /// does reaches the emulation, so any setting here leaves the match,
+    /// a replay and a savestate exactly as they were.
+    ///
+    /// Its frames come out of [`display_frame`](Self::display_frame), for
+    /// frames run with rendering on. `false` where it can't be had: no
+    /// OpenGL renderer in this build, or no OpenGL 3.2 (classic) / 4.3
+    /// (compute) driver.
+    pub fn set_display_renderer(&mut self, renderer: DisplayRenderer) -> bool {
+        let kind = match renderer.kind {
+            DisplayRendererKind::Software => 0,
+            DisplayRendererKind::OpenGl => 1,
+            DisplayRendererKind::OpenGlCompute => 2,
+        };
+        unsafe {
+            melonds_sys::mds_set_display_renderer(
+                self.ptr,
+                kind,
+                renderer.scale.clamp(1, 16) as i32,
+                renderer.hires_coordinates as i32,
+                renderer.better_polygons as i32,
+            ) != 0
+        }
+    }
+
+    /// The display renderer's last frame: RGBA8, both screens side by
+    /// side (top on the left), `(width, height, pixels)` with width
+    /// `512 * scale`. `None` without a display renderer, or before its
+    /// first frame.
+    pub fn display_frame(&mut self) -> Option<(u32, u32, &[u8])> {
+        let (mut w, mut h) = (0u32, 0u32);
+        let ptr = unsafe { melonds_sys::mds_display_frame(self.ptr, &mut w, &mut h) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some((w, h, unsafe { std::slice::from_raw_parts(ptr, (w * h * 4) as usize) }))
     }
 
     /// The current front framebuffers (top, bottom), 256x192 each, in
