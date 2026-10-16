@@ -13,6 +13,8 @@
 
 #include "instance.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -37,8 +39,16 @@ struct MdsDisplay
     int kind = 0;
     int scale = 1;
     GLuint fbo = 0;
+    // The readback ring: each displayed frame is copied into a pixel
+    // buffer without waiting for the GPU, and collected once its fence
+    // says the GPU is done with it.
+    static constexpr int kRing = 3;
+    GLuint pbo[kRing] = {};
+    GLsync fence[kRing] = {};
+    uint32_t pbo_scale[kRing] = {};
+    int next = 0;
+    size_t pbo_size = 0;
     std::vector<uint8_t> frame;
-    std::vector<uint8_t> row;
     uint32_t width = 0;
     uint32_t height = 0;
     bool has_frame = false;
@@ -116,6 +126,9 @@ bool create_context(MdsDisplay& d)
     static bool gl_loaded = false;
     if (!gl_loaded)
         gl_loaded = gladLoadGL() != 0;
+    if (gl_loaded && getenv("MDS_GL_INFO"))
+        fprintf(stderr, "display renderer GL: %s / %s / %s\n", (const char*)glGetString(GL_VENDOR),
+                (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
     wglMakeCurrent(nullptr, nullptr);
     return gl_loaded;
 }
@@ -143,9 +156,37 @@ void release()
     wglMakeCurrent(nullptr, nullptr);
 }
 
-// Both output layers of the frame just drawn, into one image: top screen
-// on the left. The renderer keeps row 0 at the top of the screen (its
-// frontend samples it that way), so rows come out in display order.
+// A finished readback, into the display frame: both layers side by
+// side, top screen on the left. The renderer keeps row 0 at the top of
+// the screen (its frontend samples it that way), so rows are in order.
+void collect(MdsDisplay& d, int slot)
+{
+    const uint32_t scale = d.pbo_scale[slot];
+    const uint32_t sw = 256 * scale, sh = 192 * scale;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
+    const uint8_t* src = static_cast<const uint8_t*>(
+        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, size_t(sw) * sh * 4 * 2, GL_MAP_READ_BIT));
+    if (src)
+    {
+        d.width = sw * 2;
+        d.height = sh;
+        d.frame.resize(size_t(d.width) * d.height * 4);
+        for (uint32_t layer = 0; layer < 2; layer++)
+            for (uint32_t y = 0; y < sh; y++)
+                memcpy(&d.frame[(size_t(y) * d.width + layer * sw) * 4],
+                       &src[(size_t(layer) * sh + y) * sw * 4], size_t(sw) * 4);
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        d.has_frame = true;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteSync(d.fence[slot]);
+    d.fence[slot] = nullptr;
+}
+
+// Queue the frame just drawn for readback, then take the newest one the
+// GPU has finished. Nothing here waits for the GPU unless the ring is
+// full, so the picture shown is usually the previous frame's: the GPU
+// runs a frame behind the emulation, as it does in melonDS's own window.
 void read_back(MdsNds* w, MdsDisplay& d)
 {
     Renderer* shadow = w->nds->GPU.GetShadowRenderer();
@@ -158,30 +199,69 @@ void read_back(MdsNds* w, MdsDisplay& d)
         return;
     GLuint tex = *static_cast<GLuint*>(top);
     const uint32_t sw = 256 * d.scale, sh = 192 * d.scale;
-    d.width = sw * 2;
-    d.height = sh;
-    d.frame.resize(size_t(d.width) * d.height * 4);
-    d.row.resize(size_t(sw) * sh * 4);
+    const size_t size = size_t(sw) * sh * 4 * 2;
+
     if (!d.fbo)
         glGenFramebuffers(1, &d.fbo);
+    if (!d.pbo[0])
+        glGenBuffers(MdsDisplay::kRing, d.pbo);
+
+    // The slot about to be reused must have been collected.
+    int slot = d.next;
+    if (d.fence[slot])
+    {
+        glClientWaitSync(d.fence[slot], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        collect(d, slot);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
+    if (d.pbo_size < size)
+    {
+        for (int i = 0; i < MdsDisplay::kRing; i++)
+        {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[i]);
+            glBufferData(GL_PIXEL_PACK_BUFFER, size, nullptr, GL_STREAM_READ);
+        }
+        d.pbo_size = size;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     for (uint32_t layer = 0; layer < 2; layer++)
     {
         glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0, layer);
         glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, d.row.data());
-        for (uint32_t y = 0; y < sh; y++)
-        {
-            const uint8_t* src = &d.row[size_t(y) * sw * 4];
-            uint8_t* dst = &d.frame[(size_t(y) * d.width + layer * sw) * 4];
-            memcpy(dst, src, size_t(sw) * 4);
-            for (uint32_t x = 0; x < sw; x++)
-                dst[x * 4 + 3] = 0xFF;
-        }
+        glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, reinterpret_cast<void*>(size_t(layer) * sw * sh * 4));
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    d.has_frame = true;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    d.fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    d.pbo_scale[slot] = d.scale;
+    d.next = (slot + 1) % MdsDisplay::kRing;
+    glFlush();
+
+    // Take every finished readback, oldest first, so the newest finished
+    // one is what is shown; stop at the first still in flight.
+    for (int i = 1; i <= MdsDisplay::kRing; i++)
+    {
+        int s2 = (slot + i) % MdsDisplay::kRing;
+        if (!d.fence[s2])
+            continue;
+        GLenum r = glClientWaitSync(d.fence[s2], 0, 0);
+        if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED)
+            break;
+        collect(d, s2);
+    }
+}
+
+void release_gl_objects(MdsDisplay& d)
+{
+    for (int i = 0; i < MdsDisplay::kRing; i++)
+        if (d.fence[i])
+            glDeleteSync(d.fence[i]);
+    if (d.pbo[0])
+        glDeleteBuffers(MdsDisplay::kRing, d.pbo);
+    if (d.fbo)
+        glDeleteFramebuffers(1, &d.fbo);
 }
 
 } // namespace
@@ -199,8 +279,7 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
             if (current(*w->display))
             {
                 w->nds->GPU.SetShadowRenderer(nullptr);
-                if (w->display->fbo)
-                    glDeleteFramebuffers(1, &w->display->fbo);
+                release_gl_objects(*w->display);
                 release();
             }
             destroy_context(*w->display);
@@ -239,19 +318,20 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
             return 0;
         }
         renderer->Reset();
-        renderer->SetRenderSettings(settings);
-        while (renderer->NeedsShaderCompile())
-        {
-            int current_step = 0, count = 0;
-            renderer->ShaderCompileStep(current_step, count);
-        }
         w->nds->GPU.SetShadowRenderer(std::move(renderer));
         d.kind = kind;
     }
-    else
+    // New settings, then whatever shaders they need, all of them now: the
+    // compute renderer's depend on the scale and the coordinate mode, and
+    // one drawing with some not yet built shows black 3D and garbage.
+    Renderer* shadow = w->nds->GPU.GetShadowRenderer();
+    shadow->SetRenderSettings(settings);
+    while (shadow->NeedsShaderCompile())
     {
-        w->nds->GPU.GetShadowRenderer()->SetRenderSettings(settings);
+        int current_step = 0, count = 0;
+        shadow->ShaderCompileStep(current_step, count);
     }
+    w->nds->GPU.ShadowMissedFrame = true;
     d.scale = scale;
     d.has_frame = false;
     release();
