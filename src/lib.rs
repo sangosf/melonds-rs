@@ -439,6 +439,8 @@ unsafe impl Send for Nds {}
 pub enum Error {
     #[error("cart rejected (not a parseable NDS ROM)")]
     BadRom,
+    #[error("DS firmware favorite color must be in 0..=15 (got {0})")]
+    InvalidFirmwareColor(u8),
     #[error("savestate failed")]
     Savestate,
 }
@@ -450,6 +452,24 @@ impl Nds {
     /// receives this instance's callbacks and nothing else's; whatever
     /// tells one seat from another lives in it.
     pub fn new(rom: &[u8], save: Option<&[u8]>, instance_id: u32, host: Box<dyn Host>) -> Result<Self, Error> {
+        Self::new_with_firmware_color(rom, save, instance_id, host, None)
+    }
+
+    /// Like [`Self::new`], with an optional favorite-color index in the
+    /// generated firmware. `None` preserves the generated default.
+    /// An index outside `0..=15` returns [`Error::InvalidFirmwareColor`].
+    pub fn new_with_firmware_color(
+        rom: &[u8],
+        save: Option<&[u8]>,
+        instance_id: u32,
+        host: Box<dyn Host>,
+        firmware_color: Option<u8>,
+    ) -> Result<Self, Error> {
+        let firmware_color = match firmware_color {
+            None => -1,
+            Some(color @ 0..=15) => i32::from(color),
+            Some(color) => return Err(Error::InvalidFirmwareColor(color)),
+        };
         // The vtable is static and identical for every instance; what
         // varies per instance rides in `userdata`.
         static VTABLE_INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -467,13 +487,14 @@ impl Nds {
             None => (std::ptr::null(), 0),
         };
         let ptr = unsafe {
-            melonds_sys::mds_nds_new(
+            melonds_sys::mds_nds_new_with_firmware_color(
                 rom.as_ptr(),
                 rom.len() as u32,
                 save_ptr,
                 save_len,
                 instance_id as i32,
                 &*host as *const Box<dyn Host> as *mut std::ffi::c_void,
+                firmware_color,
             )
         };
         if ptr.is_null() {

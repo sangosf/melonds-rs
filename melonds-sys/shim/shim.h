@@ -53,6 +53,10 @@ void mds_set_host_vtable(const MdsHostVtable* vt);
 // be null for a blank save. Returns null on cart parse failure.
 MdsNds* mds_nds_new(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, uint32_t save_len, int instance_id,
                     void* userdata);
+// Same as mds_nds_new, with a generated firmware favorite color (0–15).
+// Pass -1 for the generated default. An invalid color returns null.
+MdsNds* mds_nds_new_with_firmware_color(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, uint32_t save_len,
+                                        int instance_id, void* userdata, int firmware_color);
 void mds_nds_free(MdsNds* nds);
 
 // Pin the cart RTC. Call before mds_boot.

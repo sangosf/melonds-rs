@@ -32,6 +32,15 @@ void mds_set_host_vtable(const MdsHostVtable* vt)
 MdsNds* mds_nds_new(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, uint32_t save_len, int instance_id,
                     void* userdata)
 {
+    return mds_nds_new_with_firmware_color(rom, rom_len, save, save_len, instance_id, userdata, -1);
+}
+
+MdsNds* mds_nds_new_with_firmware_color(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, uint32_t save_len,
+                                        int instance_id, void* userdata, int firmware_color)
+{
+    if (firmware_color < -1 || firmware_color > 15)
+        return nullptr;
+
     auto wrapper = std::make_unique<MdsNds>();
     wrapper->userdata = userdata;
 
@@ -64,6 +73,16 @@ MdsNds* mds_nds_new(const uint8_t* rom, uint32_t rom_len, const uint8_t* save, u
         header.MacAddr = mac;
         header.UpdateChecksum();
         args.Firmware.UpdateChecksums();
+    }
+
+    if (firmware_color >= 0)
+    {
+        // Either of the two user settings copies can be selected at boot.
+        for (auto& user : args.Firmware.GetUserData())
+        {
+            user.FavoriteColor = static_cast<u8>(firmware_color);
+            user.UpdateChecksum();
+        }
     }
 
     NDSCart::NDSCartArgs cart_args {};
