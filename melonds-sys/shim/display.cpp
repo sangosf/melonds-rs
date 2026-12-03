@@ -152,13 +152,27 @@ struct MdsDisplay
     GLuint pbo[kRing] = {};
     GLsync fence[kRing] = {};
     uint32_t pbo_scale[kRing] = {};
+    // Which settings each readback was drawn with, and whether they had
+    // settled by then (see kSettle).
+    uint32_t pbo_epoch[kRing] = {};
+    bool pbo_settled[kRing] = {};
     int next = 0;
+    // The settings' generation, and frames drawn with them so far.
+    uint32_t epoch = 0;
+    uint32_t drawn = 0;
     size_t pbo_size = 0;
     std::vector<uint8_t> frame;
     uint32_t width = 0;
     uint32_t height = 0;
     bool has_frame = false;
 };
+
+// Frames drawn after a settings change before one is shown: the first has
+// no 3D drawn with the new settings yet (the 3D scene is drawn a frame
+// ahead), and new buffers and textures hold whatever was in that memory
+// before (white, or an old picture) until drawn into. Until then the last
+// frame shown stays, so a change never shows a half-made picture.
+constexpr uint32_t kSettle = 3;
 
 namespace
 {
@@ -267,6 +281,13 @@ void release()
 // the screen (1.1's frontend samples it that way), so rows are in order.
 void collect(MdsDisplay& d, int slot)
 {
+    if (d.pbo_epoch[slot] != d.epoch || !d.pbo_settled[slot])
+    {
+        // Drawn with other settings, or before these settled: dropped.
+        glDeleteSync(d.fence[slot]);
+        d.fence[slot] = nullptr;
+        return;
+    }
     const uint32_t scale = d.pbo_scale[slot];
     const uint32_t sw = 256 * scale, sh = 192 * scale;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
@@ -345,6 +366,8 @@ void read_back(MdsNds* w, MdsDisplay& d)
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     d.fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     d.pbo_scale[slot] = d.scale;
+    d.pbo_epoch[slot] = d.epoch;
+    d.pbo_settled[slot] = ++d.drawn >= kSettle;
     d.next = (slot + 1) % MdsDisplay::kRing;
     glFlush();
 
@@ -447,7 +470,9 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
     }
     w->nds->GPU.ShadowMissedFrame = true;
     d.scale = scale;
-    d.has_frame = false;
+    // The last frame shown stays until these settings have settled.
+    d.epoch++;
+    d.drawn = 0;
     release();
     return 1;
 }
