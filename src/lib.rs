@@ -410,6 +410,8 @@ struct DisplayFrames {
     next: Vec<u8>,
     /// Earlier frames, reused once nobody else holds them.
     retired: Vec<std::sync::Arc<Vec<u8>>>,
+    /// The settings the renderer has, while it has some.
+    applied: Option<DisplayRenderer>,
 }
 
 impl DisplayFrames {
@@ -890,6 +892,11 @@ impl Nds {
     /// OpenGL renderer in this build, or no OpenGL 3.2 (classic) / 4.3
     /// (compute) driver.
     pub fn set_display_renderer(&mut self, renderer: DisplayRenderer) -> bool {
+        // The same settings again: nothing to redo (a redo would hold
+        // the picture for the settling frames).
+        if self.display.applied == Some(renderer) {
+            return true;
+        }
         let kind = match renderer.kind {
             DisplayRendererKind::Software => 0,
             DisplayRendererKind::OpenGl => 1,
@@ -909,8 +916,20 @@ impl Nds {
         // have settled (the core holds new readbacks back until then).
         if kind == 0 || !ok {
             self.display = DisplayFrames::default();
+        } else {
+            self.display.applied = Some(renderer);
         }
         ok
+    }
+
+    /// Read the display renderer's frames back at `scale` (1 to its
+    /// internal resolution; 0, or above it, is the internal resolution):
+    /// the GPU shrinks the picture first, so a window that shows the
+    /// screens smaller than they are drawn takes them at the size it
+    /// shows. The 3D is still drawn at the internal resolution. From the
+    /// next frame drawn; no settling, the frame shown just changes size.
+    pub fn set_display_output_scale(&mut self, scale: u8) {
+        unsafe { melonds_sys::mds_display_set_output_scale(self.ptr, scale as i32) };
     }
 
     /// The display renderer's last frame: RGBA8, both screens side by

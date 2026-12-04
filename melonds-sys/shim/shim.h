@@ -110,6 +110,12 @@ const uint8_t* mds_display_frame(MdsNds* nds, uint32_t* width, uint32_t* height)
 // Bytes a display renderer frame takes at the current settings; 0 with
 // no display renderer.
 size_t mds_display_needed(MdsNds* nds);
+// Read frames back at scale (1 to the internal resolution; 0, or above
+// it, is the internal resolution): the GPU shrinks the picture first, so
+// a window showing the screens smaller than they are drawn gets them at
+// the size it shows, for a fraction of the copying. Takes effect from the
+// next frame drawn.
+void mds_display_set_output_scale(MdsNds* nds, int scale);
 // Where the next finished readback goes instead of the display renderer's
 // own frame: the caller's buffer of len bytes, used once (by the first
 // readback collected after this call) and only if big enough. Null to

@@ -143,6 +143,15 @@ struct MdsDisplay
     // 1 classic, 2 compute.
     int kind = 0;
     int scale = 1;
+    // The scale frames are read back at, 1 to `scale`; 0 is `scale`. Below
+    // it, the GPU shrinks the picture first (halving, then one last
+    // linear step), so only what the window shows crosses to the CPU.
+    int out_scale = 0;
+    // The shrinking's two work textures, used in turn.
+    GLuint shrink_tex[2] = {};
+    GLuint shrink_fbo[2] = {};
+    uint32_t shrink_w[2] = {};
+    uint32_t shrink_h[2] = {};
     V11Display* renderer = nullptr;
     GLuint fbo = 0;
     // The readback ring: each displayed frame is copied into a pixel
@@ -172,6 +181,12 @@ struct MdsDisplay
     size_t target_len = 0;
     int fresh = 0;
 };
+
+// The scale a frame is read back at.
+static int out_scale_of(const MdsDisplay& d)
+{
+    return d.out_scale > 0 && d.out_scale < d.scale ? d.out_scale : d.scale;
+}
 
 // Frames drawn after a settings change before one is shown: the first has
 // no 3D drawn with the new settings yet (the 3D scene is drawn a frame
@@ -348,11 +363,67 @@ void read_back(MdsNds* w, MdsDisplay& d)
     GLuint tex = GLuint(bound);
     if (!tex)
         return;
-    const uint32_t sw = 256 * d.scale, sh = 192 * d.scale;
+    const uint32_t out = out_scale_of(d);
+    const uint32_t sw = 256 * out, sh = 192 * out;
     const size_t size = size_t(sw) * sh * 4 * 2;
 
     if (!d.fbo)
         glGenFramebuffers(1, &d.fbo);
+
+    // The screens to read: in the compositor's output (2-line gap between
+    // them), or shrunk to the readback scale in a work texture (no gap).
+    GLuint read_fbo = d.fbo;
+    uint32_t gap = 2;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (out < uint32_t(d.scale))
+    {
+        const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        uint32_t cur = d.scale;
+        int work = 0;
+        while (cur > out)
+        {
+            // Halve while that stays at or above the target (an exact
+            // 2x2 average), then one linear step to it.
+            const uint32_t to = cur / 2 >= out ? cur / 2 : out;
+            const uint32_t w = 256 * to, h = 192 * 2 * to;
+            if (!d.shrink_tex[work])
+            {
+                glGenTextures(1, &d.shrink_tex[work]);
+                glGenFramebuffers(1, &d.shrink_fbo[work]);
+            }
+            if (d.shrink_w[work] != w || d.shrink_h[work] != h)
+            {
+                glBindTexture(GL_TEXTURE_2D, d.shrink_tex[work]);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d.shrink_fbo[work]);
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       d.shrink_tex[work], 0);
+                d.shrink_w[work] = w;
+                d.shrink_h[work] = h;
+            }
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d.shrink_fbo[work]);
+            for (uint32_t screen = 0; screen < 2; screen++)
+            {
+                const GLint sy = GLint(screen * (192 + gap) * cur);
+                const GLint dy = GLint(screen * 192 * to);
+                glBlitFramebuffer(0, sy, 256 * cur, sy + 192 * cur, 0, dy, 256 * to, dy + 192 * to,
+                                  GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            }
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            read_fbo = d.shrink_fbo[work];
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+            gap = 0;
+            cur = to;
+            work ^= 1;
+        }
+        if (scissor)
+            glEnable(GL_SCISSOR_TEST);
+    }
     if (!d.pbo[0])
         glGenBuffers(MdsDisplay::kRing, d.pbo);
 
@@ -374,19 +445,18 @@ void read_back(MdsNds* w, MdsDisplay& d)
         d.pbo_size = size;
         glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     // The compositor writes 1.1's framebuffer byte order (BGRA, which its
     // frontend uploads and samples as is): read it back swapped into RGBA.
     for (uint32_t screen = 0; screen < 2; screen++)
-        glReadPixels(0, screen * (192 + 2) * d.scale, sw, sh, GL_BGRA, GL_UNSIGNED_BYTE,
+        glReadPixels(0, screen * (192 + gap) * out, sw, sh, GL_BGRA, GL_UNSIGNED_BYTE,
                      reinterpret_cast<void*>(size_t(screen) * sw * sh * 4));
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     d.fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    d.pbo_scale[slot] = d.scale;
+    d.pbo_scale[slot] = out;
     d.pbo_epoch[slot] = d.epoch;
     d.pbo_settled[slot] = ++d.drawn >= kSettle;
     d.next = (slot + 1) % MdsDisplay::kRing;
@@ -415,6 +485,13 @@ void release_gl_objects(MdsDisplay& d)
         glDeleteBuffers(MdsDisplay::kRing, d.pbo);
     if (d.fbo)
         glDeleteFramebuffers(1, &d.fbo);
+    for (int i = 0; i < 2; i++)
+    {
+        if (d.shrink_fbo[i])
+            glDeleteFramebuffers(1, &d.shrink_fbo[i]);
+        if (d.shrink_tex[i])
+            glDeleteTextures(1, &d.shrink_tex[i]);
+    }
 }
 
 } // namespace
@@ -523,8 +600,14 @@ size_t mds_display_needed(MdsNds* w)
 {
     if (!w->display || !w->display->renderer)
         return 0;
-    const size_t s = w->display->scale;
+    const size_t s = out_scale_of(*w->display);
     return 256 * s * 192 * s * 4 * 2;
+}
+
+void mds_display_set_output_scale(MdsNds* w, int scale)
+{
+    if (w->display)
+        w->display->out_scale = scale < 0 ? 0 : scale;
 }
 
 void mds_display_set_target(MdsNds* w, uint8_t* target, size_t len)
@@ -575,6 +658,8 @@ size_t mds_display_needed(MdsNds*)
 {
     return 0;
 }
+
+void mds_display_set_output_scale(MdsNds*, int) {}
 
 void mds_display_set_target(MdsNds*, uint8_t*, size_t) {}
 
