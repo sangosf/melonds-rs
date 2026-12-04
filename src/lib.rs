@@ -932,6 +932,16 @@ impl Nds {
         unsafe { melonds_sys::mds_display_set_output_scale(self.ptr, scale as i32) };
     }
 
+    /// Whether frames run at the pace they are watched (the default):
+    /// the display renderer then keeps at most one frame of GPU work
+    /// queued, so a window drawing on the same GPU never waits behind
+    /// several. Off for frames run as fast as they go (a catch-up, a
+    /// seek), which then overlap on the GPU as far as the readback ring
+    /// allows.
+    pub fn set_display_paced(&mut self, paced: bool) {
+        unsafe { melonds_sys::mds_display_set_paced(self.ptr, paced as i32) };
+    }
+
     /// The display renderer's last frame: RGBA8, both screens side by
     /// side (top on the left), `(width, height, pixels)` with width
     /// `512 * scale`. `None` without a display renderer, or before its

@@ -147,6 +147,9 @@ struct MdsDisplay
     // it, the GPU shrinks the picture first (halving, then one last
     // linear step), so only what the window shows crosses to the CPU.
     int out_scale = 0;
+    // Frames come at the pace they are watched (see
+    // mds_display_set_paced): at most one frame of GPU work queued.
+    bool paced = true;
     // The shrinking's two work textures, used in turn.
     GLuint shrink_tex[2] = {};
     GLuint shrink_fbo[2] = {};
@@ -433,7 +436,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
     // whatever is ahead of it) never waits behind several of ours.
     {
         const int prev = (d.next + MdsDisplay::kRing - 1) % MdsDisplay::kRing;
-        if (d.fence[prev])
+        if (d.paced && d.fence[prev])
         {
             glClientWaitSync(d.fence[prev], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
             collect(d, prev);
@@ -616,6 +619,12 @@ size_t mds_display_needed(MdsNds* w)
     return 256 * s * 192 * s * 4 * 2;
 }
 
+void mds_display_set_paced(MdsNds* w, int paced)
+{
+    if (w->display)
+        w->display->paced = paced != 0;
+}
+
 void mds_display_set_output_scale(MdsNds* w, int scale)
 {
     if (w->display)
@@ -672,6 +681,8 @@ size_t mds_display_needed(MdsNds*)
 }
 
 void mds_display_set_output_scale(MdsNds*, int) {}
+
+void mds_display_set_paced(MdsNds*, int) {}
 
 void mds_display_set_target(MdsNds*, uint8_t*, size_t) {}
 

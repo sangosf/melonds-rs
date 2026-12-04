@@ -116,6 +116,12 @@ size_t mds_display_needed(MdsNds* nds);
 // the size it shows, for a fraction of the copying. Takes effect from the
 // next frame drawn.
 void mds_display_set_output_scale(MdsNds* nds, int scale);
+// Whether frames run at the pace they are watched (the default): then
+// a frame's readback waits for the frame before it, so at most one frame
+// of GPU work is queued and a window drawing on the same GPU never waits
+// behind several. Off for frames run as fast as they go (a catch-up, a
+// seek): the GPU work then queues up to the readback ring's depth.
+void mds_display_set_paced(MdsNds* nds, int paced);
 // Where the next finished readback goes instead of the display renderer's
 // own frame: the caller's buffer of len bytes, used once (by the first
 // readback collected after this call) and only if big enough. Null to
