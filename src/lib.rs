@@ -392,6 +392,50 @@ pub struct Nds {
     /// way — so they carry the same table type.
     watches: Option<Box<TrapTable>>,
     watches7: Option<Box<TrapTable>>,
+    /// The display renderer's frames, held on this side (see
+    /// [`DisplayFrames`]).
+    display: DisplayFrames,
+}
+
+/// The display renderer's frames, in buffers this side owns: each frame
+/// run lends the core the next one to read the GPU's picture straight
+/// into, so a frame costs one copy out of the GPU's memory, and the
+/// newest is shared ([`Nds::display_frame_shared`]) rather than copied
+/// again.
+#[derive(Default)]
+struct DisplayFrames {
+    /// The newest frame: width, height, RGBA8.
+    current: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+    /// The buffer lent to the core for the next frame.
+    next: Vec<u8>,
+    /// Earlier frames, reused once nobody else holds them.
+    retired: Vec<std::sync::Arc<Vec<u8>>>,
+}
+
+impl DisplayFrames {
+    /// Frames kept for reuse; past that a buffer is just dropped. The
+    /// host holds a frame or two for a while (its window, its own last
+    /// frame), so a few are kept to always have one free.
+    const RETIRED_KEPT: usize = 4;
+
+    /// `pixels` (`width` x `height`) is the newest frame now.
+    fn publish(&mut self, width: u32, height: u32, mut pixels: Vec<u8>) {
+        pixels.truncate(width as usize * height as usize * 4);
+        if let Some((_, _, old)) = self.current.replace((width, height, std::sync::Arc::new(pixels))) {
+            self.retired.push(old);
+        }
+        while self.retired.len() > Self::RETIRED_KEPT {
+            self.retired.remove(0);
+        }
+    }
+
+    /// A buffer nobody else holds, or an empty one.
+    fn spare(&mut self) -> Vec<u8> {
+        match self.retired.iter().position(|b| std::sync::Arc::strong_count(b) == 1) {
+            Some(i) => std::sync::Arc::try_unwrap(self.retired.swap_remove(i)).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// What a trap trampoline needs: the handlers, by address, and a way
@@ -423,6 +467,7 @@ unsafe extern "C" fn trap_trampoline(userdata: *mut std::ffi::c_void, addr: u32)
         traps7: None,
         watches: None,
         watches7: None,
+        display: DisplayFrames::default(),
     };
     handler(&mut nds);
     // The borrowed wrapper must not free the instance or disarm the
@@ -509,6 +554,7 @@ impl Nds {
             traps7: None,
             watches: None,
             watches7: None,
+            display: DisplayFrames::default(),
         })
     }
 
@@ -746,7 +792,45 @@ impl Nds {
 
     /// Run one video frame. Returns emulated scanlines (0 = core stopped).
     pub fn run_frame(&mut self) -> u32 {
-        unsafe { melonds_sys::mds_run_frame(self.ptr) }
+        // With a display renderer, lend the core a buffer of the frame's
+        // size to read its picture into.
+        let need = unsafe { melonds_sys::mds_display_needed(self.ptr) };
+        if need == 0 {
+            return unsafe { melonds_sys::mds_run_frame(self.ptr) };
+        }
+        let d = &mut self.display;
+        if d.next.len() < need {
+            d.next = d.spare();
+            d.next.resize(need, 0);
+        }
+        unsafe { melonds_sys::mds_display_set_target(self.ptr, d.next.as_mut_ptr(), d.next.len()) };
+        let lines = unsafe { melonds_sys::mds_run_frame(self.ptr) };
+        unsafe { melonds_sys::mds_display_set_target(self.ptr, std::ptr::null_mut(), 0) };
+        let (mut w, mut h) = (0u32, 0u32);
+        match unsafe { melonds_sys::mds_display_take(self.ptr, &mut w, &mut h) } {
+            // Read into the lent buffer.
+            1 => {
+                let pixels = std::mem::take(&mut d.next);
+                // The next buffer is found at the next frame, once the
+                // host has let go of the frame before this one.
+                d.publish(w, h, pixels);
+            }
+            // Read into the core's own frame (the lent one was used up,
+            // or too small): copied out.
+            2 => {
+                let (mut fw, mut fh) = (0u32, 0u32);
+                let ptr = unsafe { melonds_sys::mds_display_frame(self.ptr, &mut fw, &mut fh) };
+                if !ptr.is_null() {
+                    let src = unsafe { std::slice::from_raw_parts(ptr, (fw * fh * 4) as usize) };
+                    let mut pixels = d.spare();
+                    pixels.clear();
+                    pixels.extend_from_slice(src);
+                    d.publish(fw, fh, pixels);
+                }
+            }
+            _ => {}
+        }
+        lines
     }
 
     /// Set the held keys (active-high, see [`keys`]).
@@ -811,7 +895,7 @@ impl Nds {
             DisplayRendererKind::OpenGl => 1,
             DisplayRendererKind::OpenGlCompute => 2,
         };
-        unsafe {
+        let ok = unsafe {
             melonds_sys::mds_set_display_renderer(
                 self.ptr,
                 kind,
@@ -819,7 +903,14 @@ impl Nds {
                 renderer.hires_coordinates as i32,
                 renderer.better_polygons as i32,
             ) != 0
+        };
+        // Off, or not to be had: no display frames from here on. A
+        // change of settings keeps the last frame up until the new ones
+        // have settled (the core holds new readbacks back until then).
+        if kind == 0 || !ok {
+            self.display = DisplayFrames::default();
         }
+        ok
     }
 
     /// The display renderer's last frame: RGBA8, both screens side by
@@ -827,12 +918,13 @@ impl Nds {
     /// `512 * scale`. `None` without a display renderer, or before its
     /// first frame.
     pub fn display_frame(&mut self) -> Option<(u32, u32, &[u8])> {
-        let (mut w, mut h) = (0u32, 0u32);
-        let ptr = unsafe { melonds_sys::mds_display_frame(self.ptr, &mut w, &mut h) };
-        if ptr.is_null() {
-            return None;
-        }
-        Some((w, h, unsafe { std::slice::from_raw_parts(ptr, (w * h * 4) as usize) }))
+        self.display.current.as_ref().map(|(w, h, px)| (*w, *h, &px[..]))
+    }
+
+    /// [`display_frame`](Self::display_frame), shared: the same buffer,
+    /// never written again while anyone holds it.
+    pub fn display_frame_shared(&self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
+        self.display.current.clone()
     }
 
     /// The current front framebuffers (top, bottom), 256x192 each, in

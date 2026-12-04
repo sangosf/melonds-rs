@@ -107,6 +107,19 @@ int mds_set_display_renderer(MdsNds* nds, int kind, int scale, int hires_coordin
 // (top on the left), 512*scale x 192*scale. Null before its first frame.
 // Valid until the next mds_run_frame.
 const uint8_t* mds_display_frame(MdsNds* nds, uint32_t* width, uint32_t* height);
+// Bytes a display renderer frame takes at the current settings; 0 with
+// no display renderer.
+size_t mds_display_needed(MdsNds* nds);
+// Where the next finished readback goes instead of the display renderer's
+// own frame: the caller's buffer of len bytes, used once (by the first
+// readback collected after this call) and only if big enough. Null to
+// stop. The buffer must stay put until mds_display_take says it was used
+// or a null target is set.
+void mds_display_set_target(MdsNds* nds, uint8_t* target, size_t len);
+// What the readbacks collected since the last call left: 0 nothing new,
+// 1 a new frame, last written to the target, 2 a new frame, last written
+// to the renderer's own frame (mds_display_frame). With the frame's size.
+int mds_display_take(MdsNds* nds, uint32_t* width, uint32_t* height);
 
 // Drain up to max_frames stereo sample pairs into out (interleaved L/R,
 // so out must hold 2*max_frames i16). Returns pairs written.

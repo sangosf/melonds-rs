@@ -165,6 +165,12 @@ struct MdsDisplay
     uint32_t width = 0;
     uint32_t height = 0;
     bool has_frame = false;
+    // The caller's buffer for the next collected frame (see
+    // mds_display_set_target), and what collecting left since the last
+    // mds_display_take: 0 nothing, 1 in the target, 2 in `frame`.
+    uint8_t* target = nullptr;
+    size_t target_len = 0;
+    int fresh = 0;
 };
 
 // Frames drawn after a settings change before one is shown: the first has
@@ -297,13 +303,28 @@ void collect(MdsDisplay& d, int slot)
     {
         d.width = sw * 2;
         d.height = sh;
-        d.frame.resize(size_t(d.width) * d.height * 4);
+        const size_t need = size_t(d.width) * d.height * 4;
+        // Straight into the caller's buffer when it has one big enough
+        // (one copy out of the GPU's, not two), else into our own.
+        uint8_t* dst;
+        if (d.target && d.target_len >= need)
+        {
+            dst = d.target;
+            d.target = nullptr;
+            d.fresh = 1;
+        }
+        else
+        {
+            d.frame.resize(need);
+            dst = d.frame.data();
+            d.fresh = 2;
+            d.has_frame = true;
+        }
         for (uint32_t layer = 0; layer < 2; layer++)
             for (uint32_t y = 0; y < sh; y++)
-                memcpy(&d.frame[(size_t(y) * d.width + layer * sw) * 4],
+                memcpy(&dst[(size_t(y) * d.width + layer * sw) * 4],
                        &src[(size_t(layer) * sh + y) * sw * 4], size_t(sw) * 4);
         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        d.has_frame = true;
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glDeleteSync(d.fence[slot]);
@@ -498,6 +519,34 @@ const uint8_t* mds_display_frame(MdsNds* w, uint32_t* width, uint32_t* height)
     return w->display->frame.data();
 }
 
+size_t mds_display_needed(MdsNds* w)
+{
+    if (!w->display || !w->display->renderer)
+        return 0;
+    const size_t s = w->display->scale;
+    return 256 * s * 192 * s * 4 * 2;
+}
+
+void mds_display_set_target(MdsNds* w, uint8_t* target, size_t len)
+{
+    if (!w->display)
+        return;
+    w->display->target = target;
+    w->display->target_len = target ? len : 0;
+}
+
+int mds_display_take(MdsNds* w, uint32_t* width, uint32_t* height)
+{
+    if (!w->display)
+        return 0;
+    MdsDisplay& d = *w->display;
+    const int fresh = d.fresh;
+    d.fresh = 0;
+    *width = d.width;
+    *height = d.height;
+    return fresh;
+}
+
 void mds_display_free(MdsNds* w)
 {
     mds_set_display_renderer(w, 0, 1, 0, 0);
@@ -520,6 +569,18 @@ void mds_display_end(MdsNds*) {}
 const uint8_t* mds_display_frame(MdsNds*, uint32_t*, uint32_t*)
 {
     return nullptr;
+}
+
+size_t mds_display_needed(MdsNds*)
+{
+    return 0;
+}
+
+void mds_display_set_target(MdsNds*, uint8_t*, size_t) {}
+
+int mds_display_take(MdsNds*, uint32_t*, uint32_t*)
+{
+    return 0;
 }
 
 void mds_display_free(MdsNds*) {}
