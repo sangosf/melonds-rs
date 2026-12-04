@@ -427,6 +427,18 @@ void read_back(MdsNds* w, MdsDisplay& d)
     if (!d.pbo[0])
         glGenBuffers(MdsDisplay::kRing, d.pbo);
 
+    // The frame before this one must be done on the GPU before this one
+    // is queued: the GPU then holds at most this frame's work, so the
+    // window's own drawing (another API on the same GPU, queued behind
+    // whatever is ahead of it) never waits behind several of ours.
+    {
+        const int prev = (d.next + MdsDisplay::kRing - 1) % MdsDisplay::kRing;
+        if (d.fence[prev])
+        {
+            glClientWaitSync(d.fence[prev], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            collect(d, prev);
+        }
+    }
     // The slot about to be reused must have been collected.
     int slot = d.next;
     if (d.fence[slot])
