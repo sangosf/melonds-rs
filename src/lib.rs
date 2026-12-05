@@ -302,6 +302,9 @@ static VTABLE: melonds_sys::MdsHostVtable = melonds_sys::MdsHostVtable {
     mp_clock: Some(host_mp_clock),
 };
 
+/// See [`Nds::savestate_redos`].
+static SAVESTATE_REDOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Where a savestate buffer's contents came from: the console that
 /// filled it and the point in that console's history it holds.
 ///
@@ -1033,6 +1036,14 @@ impl Nds {
         unsafe { melonds_sys::mds_sys_timestamp(self.ptr) }
     }
 
+    /// How many savestates had to be written again since the process
+    /// started, on every console: a buffer that turned out too small, or
+    /// a state whose length moved under the dirty-page shortcut. Each is
+    /// a whole extra save; a diagnostics log reads this.
+    pub fn savestate_redos() -> u64 {
+        SAVESTATE_REDOS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Serialize the full instance state into `buf` (cleared first).
     /// Serialize the full instance state into `buf`.
     ///
@@ -1048,6 +1059,7 @@ impl Nds {
     /// the pages written since. See [`StateGen`]; passing the default
     /// is the same as [`save_state`](Nds::save_state).
     pub fn save_state_since(&mut self, buf: &mut Vec<u8>, prev: StateGen) -> Result<StateGen, Error> {
+        let mut first = true;
         // The shortcut needs the buffer to be laid out exactly as that
         // generation left it: same console, same length.
         let mut since = if prev.epoch == self.state_epoch && prev.len == buf.len() {
@@ -1056,6 +1068,9 @@ impl Nds {
             0
         };
         loop {
+            if !std::mem::take(&mut first) {
+                SAVESTATE_REDOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // The first save probes with a generous ceiling; after that
             // the measured size (plus slack) is the size, and a DS state
             // runs ~6 MB rather than the 20 MB the probe reserves.
@@ -1092,6 +1107,7 @@ impl Nds {
                 if cap >= 256 << 20 {
                     return Err(Error::Savestate);
                 }
+                SAVESTATE_REDOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 cap *= 2;
             }
         }
