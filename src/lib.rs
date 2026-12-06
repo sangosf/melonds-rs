@@ -872,6 +872,17 @@ impl Nds {
         unsafe { melonds_sys::mds_set_render(self.ptr, enabled as i32) }
     }
 
+    /// Load states written by other consoles as if this one had written
+    /// them, skipping the rebuild of the per-address timing tables and
+    /// protection maps a foreign state otherwise costs (most of such a
+    /// load). Those tables can carry the history of the console that
+    /// built them, so this is for a console whose emulation feeds
+    /// nothing back: one that only presents what another simulates, and
+    /// takes that one's state over again whenever they part.
+    pub fn set_trust_foreign_states(&mut self, on: bool) {
+        unsafe { melonds_sys::mds_set_trust_foreign_states(self.ptr, on as i32) }
+    }
+
     /// Which of the console's framebuffers anyone will look at: bit 0
     /// the top screen, bit 1 the bottom. Both by default.
     ///
