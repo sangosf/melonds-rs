@@ -11,9 +11,9 @@
 //! linkage stub and `__asm__("cpuid")`. Clang on the MSVC target accepts
 //! all of it, its integrated assembler handles the `.S`, and it emits
 //! MSVC-ABI COFF with the MSVC STL and SEH unwind, which `link.exe`
-//! reads natively. The JIT is off by default (see `main`), but the
-//! compiler choice is not conditional on that: the same toolchain has to
-//! build both configurations.
+//! reads natively. Whether the JIT is built depends on the target (see
+//! `main`), but the compiler choice is not conditional on that: the same
+//! toolchain has to build both configurations.
 //!
 //! Note clang, not clang-cl: CMake sets `MSVC` for clang-cl, and
 //! melonDS's `if (NOT MSVC)` block is what applies `-fwrapv` — PUBLIC on
@@ -41,15 +41,21 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
-    // The JIT is off. It is faster — interpreting four ARM cores is a
-    // large multiple of the work — but its compiled blocks are a second
-    // copy of the console's timing behaviour that everything else here
-    // has to keep coherent: savestates have to carry it, rollback has to
-    // restore it, and a trap or watch set has to re-form it. Every one
-    // of those seams has produced a divergence, and each cost a protocol
-    // version to fix. The interpreter has no such state, so a console is
-    // a function of its inputs and nothing else. MELONDS_JIT=1 opts back
-    // in, for profiling the difference.
+    // The JIT is built for Windows x86_64, the target Sango ships, and
+    // left out elsewhere. It once had a second copy of the console's
+    // timing that rollback could not keep coherent: a block was compiled
+    // by interpreting its first run, so its shape and timings depended
+    // on that run, and a cache flush or a peer with another history ran
+    // the same inputs differently. Compiling now only reads the code,
+    // and a savestate load invalidates exactly the code it rewrote (see
+    // ARMJIT::CompileBlock and BeforeLoad), so a console on the JIT is a
+    // function of its inputs again. It still times the CPUs differently
+    // from the interpreter, so the two make different matches and
+    // whoever must agree has to run the same one: the backend's sim
+    // version says which. Other x86_64/aarch64 targets have only been
+    // checked on the interpreter (the aarch64 code generator counts
+    // cycles its own way). MELONDS_JIT=1 builds the JIT anyway,
+    // MELONDS_JIT=0 leaves it out.
     //
     // The support matrix mirrors melonDS's own CMake: x86_64/aarch64
     // only, and force-off on x86_64 macOS. Its cmake_dependent_option
@@ -59,7 +65,13 @@ fn main() {
     // explicitly.
     let jit_supported = matches!(target_arch.as_str(), "x86_64" | "aarch64")
         && !(target_os == "macos" && target_arch == "x86_64");
-    let jit = jit_supported && std::env::var("MELONDS_JIT").map(|v| v == "1").unwrap_or(false);
+    let jit_default = target_os == "windows" && target_arch == "x86_64";
+    let jit = jit_supported
+        && match std::env::var("MELONDS_JIT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => jit_default,
+        };
     println!("cargo:rerun-if-env-changed=MELONDS_JIT");
 
     let wasm = target_arch == "wasm32";

@@ -46,10 +46,10 @@ MdsNds* mds_nds_new_with_firmware_color(const uint8_t* rom, uint32_t rom_len, co
 
     NDSArgs args {};
     // Defaults from Args.h already give FreeBIOS images and JITArgs(),
-    // and we keep the JIT: interpreting four ARM cores (two per console)
-    // cannot hold 60 fps for a link. A savestate load flushes the block
-    // cache, so rollback pays a recompile, but that is far cheaper than
-    // interpreting every tick.
+    // and where the JIT is built in a console starts on it (mds_set_jit
+    // takes it off). Compiling a block only reads it and a savestate
+    // load invalidates just the code it rewrote, so a console runs the
+    // same on the JIT whatever states it went through.
     args.Firmware = Firmware(0);
     // The SPU mixes one sample every 1,024 master-clock cycles. Feeding
     // that exact rate to melonDS makes blip_buf's ratio 512:1 (its clock
@@ -161,6 +161,32 @@ void mds_set_mic_static(MdsNds* w, int on)
 void mds_set_render(MdsNds* w, int enabled)
 {
     w->nds->GPU.RenderEnabled = enabled != 0;
+}
+
+void mds_set_render_prep(MdsNds* w, int prep)
+{
+    w->nds->GPU.RenderPrepOnly = prep != 0;
+}
+
+int mds_jit_built(void)
+{
+#ifdef JIT_ENABLED
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void mds_set_jit(MdsNds* w, int enabled)
+{
+#ifdef JIT_ENABLED
+    w->jit = enabled != 0;
+    bool watching = w->nds->ARM9.WatchHandler || w->nds->ARM7.WatchHandler;
+    w->nds->SetJITArgs(w->jit && !watching ? std::optional<JITArgs>(JITArgs()) : std::nullopt);
+#else
+    (void)w;
+    (void)enabled;
+#endif
 }
 
 void mds_set_displayed_screens(MdsNds* w, uint8_t screens)
@@ -279,12 +305,14 @@ void mds_arm7_jump(MdsNds* w, uint32_t addr)
 // ---------------------------------------------------------------------
 // Traps and watches.
 
-// Traps run under the JIT: a trapped address always starts its own block
-// (CompileBlock cuts blocks in front of one) and the dispatch loop runs
-// its handler just before that block, which is the same "just before the
-// instruction" the interpreter delivers. What a new trap set changes is
-// where those boundaries fall, so installing or clearing traps re-forms
-// the block cache.
+// Traps run under the JIT: a block checks the traps on its own
+// instructions and the dispatch loop the one a block starts with, each
+// just before the instruction, as the interpreter delivers them. The
+// checks are compiled into the blocks, so installing or clearing traps
+// re-forms the block cache. Where the blocks end does not depend on the
+// trap set (on x86_64; see Compiler::InlineTraps), so a console with
+// traps runs the same match as one without, as long as the handlers
+// change nothing.
 static void apply_trap_gate(MdsNds* w)
 {
 #ifdef JIT_ENABLED
@@ -304,7 +332,7 @@ static void apply_watch_gate(MdsNds* w)
 {
 #ifdef JIT_ENABLED
     bool watching = w->nds->ARM9.WatchHandler || w->nds->ARM7.WatchHandler;
-    w->nds->SetJITArgs(watching ? std::nullopt : std::optional<JITArgs>(JITArgs()));
+    w->nds->SetJITArgs(w->jit && !watching ? std::optional<JITArgs>(JITArgs()) : std::nullopt);
     w->nds->JIT.ResetBlockCache();
 #else
     (void)w;

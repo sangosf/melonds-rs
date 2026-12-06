@@ -30,6 +30,9 @@ struct MdsNds
     void* userdata = nullptr;
     // The display renderer, when one is on (display.cpp).
     MdsDisplay* display = nullptr;
+    // Whether the embedder wants the JIT (mds_set_jit). A watch still
+    // takes the console off it while one is set.
+    bool jit = true;
 };
 
 // The host hooks, installed once by mds_set_host_vtable.

@@ -86,6 +86,18 @@ void mds_set_mic_static(MdsNds* nds, int on);
 // compositing cost for a console nobody displays; emulation (including
 // display capture into VRAM) is bit-identical either way.
 void mds_set_render(MdsNds* nds, int enabled);
+// With rendering on: whether this frame is only the one before a shown
+// frame (a rollback's re-run of it), so it draws the 3D the shown frame
+// will display and none of its own 2D. Presentation only, like
+// mds_set_render.
+void mds_set_render_prep(MdsNds* nds, int prep);
+// Whether this build has the JIT at all (1) or only the interpreter (0).
+int mds_jit_built(void);
+// Run the console on the JIT (1, the default where it is built) or the
+// interpreter (0). The two time the CPUs differently, so a console is a
+// function of its inputs only for one choice: make it before the first
+// frame and keep it. Without the JIT built in this does nothing.
+void mds_set_jit(MdsNds* nds, int enabled);
 // Which framebuffers the host shows: bit 0 top, bit 1 bottom. An engine
 // whose screen is not shown does not compose it.
 void mds_set_displayed_screens(MdsNds* nds, uint8_t screens);

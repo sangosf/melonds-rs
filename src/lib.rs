@@ -495,6 +495,12 @@ pub enum Error {
     Savestate,
 }
 
+/// Whether this build runs consoles on the JIT ([`Nds::set_jit`]) or
+/// has only the interpreter.
+pub fn jit_built() -> bool {
+    unsafe { melonds_sys::mds_jit_built() != 0 }
+}
+
 impl Nds {
     /// Boot a retail cart with FreeBIOS + generated firmware. The
     /// firmware MAC is uniquified by `instance_id` — part of the
@@ -870,6 +876,26 @@ impl Nds {
     /// goes stale while off.
     pub fn set_render(&mut self, enabled: bool) {
         unsafe { melonds_sys::mds_set_render(self.ptr, enabled as i32) }
+    }
+
+    /// With rendering on, mark the coming frames as only the one before
+    /// a shown frame: they run the 3D render the next frame displays (a
+    /// DS draws a frame's 3D during the frame before it) and skip their
+    /// own 2D compositing. For a rollback's re-run of the tick before the
+    /// presented one. Presentation only, like [`set_render`](Self::set_render):
+    /// the framebuffer of a prep frame is not meant to be looked at.
+    pub fn set_render_prep(&mut self, prep: bool) {
+        unsafe { melonds_sys::mds_set_render_prep(self.ptr, prep as i32) }
+    }
+
+    /// Run this console on the JIT (`true`, the default wherever it is
+    /// built in, see [`jit_built`]) or on the interpreter. The two time
+    /// the CPUs differently, so the same inputs make a different match on
+    /// each: choose before the first frame and keep the choice, and make
+    /// the same one on every console that has to agree. Does nothing in
+    /// a build without the JIT.
+    pub fn set_jit(&mut self, enabled: bool) {
+        unsafe { melonds_sys::mds_set_jit(self.ptr, enabled as i32) }
     }
 
     /// Which of the console's framebuffers anyone will look at: bit 0
