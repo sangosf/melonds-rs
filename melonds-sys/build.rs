@@ -86,7 +86,7 @@ fn main() {
     let build_dir = if let Some(clang) = &clang {
         build_core_windows(&out_dir, &melonds_dir, jit, clang, crt_static)
     } else {
-        build_core_unix(&melonds_dir, jit)
+        build_core_unix(&melonds_dir, jit, &pgo_flags(&manifest_dir, &out_dir, &target_os, &target_arch))
     };
 
     compile_shim(&manifest_dir, &melonds_dir, jit, clang.as_ref(), crt_static);
@@ -284,14 +284,59 @@ fn wasm32_builtins_dir(sdk: &Path) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------
+// Profile-guided optimization.
+
+/// Compiler flags for the core from `pgo/melonds.profdata`: a profile
+/// of the headless rollback benchmark (tango-gamesupport-sf3's
+/// `rollback_cost`), which makes the interpreter ~12% faster per frame.
+/// The optimizer only lays the same code out differently, so the
+/// console's behaviour is unchanged. The profile's format belongs to
+/// the clang that wrote it, Sango's llvm-mingw, so only that build
+/// (Windows x86_64 through the GNU driver) uses it.
+///
+/// MELONDS_PGO=0 builds without it. MELONDS_PGO=generate builds an
+/// instrumented core for a new profile: link with
+/// RUSTFLAGS="-C link-arg=-fprofile-instr-generate", run the benchmark
+/// with LLVM_PROFILE_FILE set, then
+/// `llvm-profdata merge -o pgo/melonds.profdata <the .profraw files>`.
+fn pgo_flags(manifest_dir: &Path, out_dir: &Path, target_os: &str, target_arch: &str) -> Vec<String> {
+    println!("cargo:rerun-if-env-changed=MELONDS_PGO");
+    let profile = manifest_dir.join("pgo").join("melonds.profdata");
+    println!("cargo:rerun-if-changed={}", profile.display());
+    match std::env::var("MELONDS_PGO").as_deref() {
+        Ok("0") => vec![],
+        Ok("generate") => vec!["-fprofile-instr-generate".into()],
+        _ if target_os == "windows" && target_arch == "x86_64" && profile.exists() => {
+            // CMake splits its flags on spaces, and a checkout path may
+            // have some: the flag names a copy in OUT_DIR instead.
+            let copy = out_dir.join("melonds.profdata");
+            std::fs::copy(&profile, &copy).expect("copy the PGO profile");
+            vec![
+                format!("-fprofile-instr-use={}", copy.display().to_string().replace('\\', "/")),
+                // Functions changed since the profile was taken just go
+                // unoptimized by it; that is not worth a warning per file.
+                "-Wno-profile-instr-out-of-date".into(),
+                "-Wno-profile-instr-unprofiled".into(),
+                "-Wno-backend-plugin".into(),
+            ]
+        }
+        _ => vec![],
+    }
+}
+
+// ---------------------------------------------------------------------
 // The core.
 
 /// The core static lib, as headless as it goes: no frontend, no OpenGL,
 /// no GDB stub. LTO'd archives only survive a link driven by the
 /// compiler that made them, and ours is driven by rustc — so plain
 /// objects. Returns the CMake binary directory.
-fn build_core_unix(melonds_dir: &Path, jit: bool) -> PathBuf {
-    cmake::Config::new(melonds_dir)
+fn build_core_unix(melonds_dir: &Path, jit: bool, pgo: &[String]) -> PathBuf {
+    let mut config = cmake::Config::new(melonds_dir);
+    for flag in pgo {
+        config.cflag(flag).cxxflag(flag);
+    }
+    config
         .profile("Release")
         .define("BUILD_QT_SDL", "OFF")
         .define("ENABLE_OGLRENDERER", if opengl() { "ON" } else { "OFF" })
