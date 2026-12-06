@@ -86,10 +86,6 @@ void mds_set_mic_static(MdsNds* nds, int on);
 // compositing cost for a console nobody displays; emulation (including
 // display capture into VRAM) is bit-identical either way.
 void mds_set_render(MdsNds* nds, int enabled);
-// Load states other instances wrote without the rebuilds a foreign state
-// normally forces (timing tables, protection regions). For a console
-// that only presents what another simulated; see NDS::TrustForeignStates.
-void mds_set_trust_foreign_states(MdsNds* nds, int on);
 // Which framebuffers the host shows: bit 0 top, bit 1 bottom. An engine
 // whose screen is not shown does not compose it.
 void mds_set_displayed_screens(MdsNds* nds, uint8_t screens);
