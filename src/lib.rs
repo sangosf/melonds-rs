@@ -1030,6 +1030,48 @@ impl Nds {
         unsafe { melonds_sys::mds_audio_queued(self.ptr).max(0) as usize }
     }
 
+    /// Leave sound channels out of the audio [`read_audio`](Self::read_audio)
+    /// gives (bit n = channel n), and out of nothing else: the channels
+    /// run, sound capture records and savestates hold just what they
+    /// would with none muted, so the console's work is the same. Host
+    /// state, like traps: not saved, kept across a
+    /// [`load_state`](Self::load_state).
+    pub fn set_audio_host_mute(&mut self, mask: u16) {
+        unsafe { melonds_sys::mds_audio_set_host_mute(self.ptr, mask) }
+    }
+
+    /// Tag the geometry commands the console takes in from now on with
+    /// `tag` (0: none), from a trap to a trap say: each polygon a tagged
+    /// BEGIN_VTXS starts carries it, for
+    /// [`set_hidden_gx_host_tags`](Self::set_hidden_gx_host_tags). The
+    /// tag is the host's, kept beside the command: the console never sees
+    /// it. Host state, not saved.
+    pub fn set_gx_host_tag(&mut self, tag: u8) {
+        unsafe { melonds_sys::mds_set_gx_host_tag(self.ptr, tag) }
+    }
+
+    /// Leave polygons whose [tag](Self::set_gx_host_tag) shares a bit
+    /// with `hidden` out of what is drawn from the next geometry flush on,
+    /// and out of nothing else: the geometry engine takes, times, stores
+    /// and counts them as it would, so the console's work is the same.
+    /// Host state, like traps: not saved, kept across a
+    /// [`load_state`](Self::load_state).
+    pub fn set_hidden_gx_host_tags(&mut self, hidden: u8) {
+        unsafe { melonds_sys::mds_set_hidden_gx_host_tags(self.ptr, hidden) }
+    }
+
+    /// Give every polygon and queued geometry command the console holds
+    /// now the [tag](Self::set_gx_host_tag) `tag`, and the commands sent
+    /// from now until [`set_gx_host_tag`](Self::set_gx_host_tag) sets
+    /// another (a draw the load cut in two); leave the polygons of the
+    /// picture already set up for drawing out of it if `tag` is
+    /// [hidden](Self::set_hidden_gx_host_tags). For geometry a
+    /// [`load_state`](Self::load_state) brought in, which comes untagged:
+    /// the host decides what it was. The console's work is unchanged.
+    pub fn tag_held_gx(&mut self, tag: u8) {
+        unsafe { melonds_sys::mds_tag_held_gx(self.ptr, tag) }
+    }
+
     /// The 4 MB main-RAM aperture.
     pub fn main_ram(&mut self) -> &mut [u8] {
         let mut mask = 0u32;
@@ -1146,6 +1188,14 @@ impl Nds {
                 cap *= 2;
             }
         }
+    }
+
+    /// How many states this console has loaded so far, from 0 at its
+    /// creation. Host code that keeps state of its own beside the
+    /// console's, in trap handlers say, sees a jump by it (a borrowed
+    /// handler's `Nds` reads the console's count, not a copy).
+    pub fn loads(&mut self) -> u64 {
+        unsafe { melonds_sys::mds_state_loads(self.ptr) }
     }
 
     pub fn load_state(&mut self, buf: &[u8]) -> Result<(), Error> {

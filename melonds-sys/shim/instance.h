@@ -36,6 +36,8 @@ struct MdsNds
     // Whether the run under way is a prep frame (mds_set_render_prep):
     // the display renderer's picture after it is not one anybody is shown.
     bool prep = false;
+    // How many states this console has loaded (mds_state_loads).
+    uint64_t loads = 0;
 };
 
 // The host hooks, installed once by mds_set_host_vtable.

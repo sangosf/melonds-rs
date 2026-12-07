@@ -220,6 +220,26 @@ int mds_audio_queued(MdsNds* w)
     return w->nds->SPU.GetOutputSize();
 }
 
+void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
+{
+    w->nds->SPU.SetHostMuteMask(mask);
+}
+
+void mds_set_gx_host_tag(MdsNds* w, uint8_t tag)
+{
+    w->nds->GPU.GPU3D.CommandHostTag = tag;
+}
+
+void mds_set_hidden_gx_host_tags(MdsNds* w, uint8_t hidden)
+{
+    w->nds->GPU.GPU3D.HiddenHostTags = hidden;
+}
+
+void mds_tag_held_gx(MdsNds* w, uint8_t tag)
+{
+    w->nds->GPU.GPU3D.TagHeldGeometry(tag);
+}
+
 uint8_t* mds_main_ram(MdsNds* w, uint32_t* mask_out)
 {
     if (mask_out)
@@ -392,7 +412,15 @@ int32_t mds_state_save(MdsNds* w, uint8_t* buf, uint32_t cap, uint32_t since, ui
 int32_t mds_state_load(MdsNds* w, const uint8_t* buf, uint32_t len, uint32_t since)
 {
     Savestate state(const_cast<uint8_t*>(buf), len, false);
-    return w->memory.DoSavestate(state, since) ? 1 : 0;
+    if (!w->memory.DoSavestate(state, since))
+        return 0;
+    w->loads++;
+    return 1;
+}
+
+uint64_t mds_state_loads(MdsNds* w)
+{
+    return w->loads;
 }
 
 uint32_t mds_save_read(MdsNds* w, uint8_t* out, uint32_t cap)

@@ -153,6 +153,21 @@ int mds_display_take(MdsNds* nds, uint32_t* width, uint32_t* height);
 int mds_audio_read(MdsNds* nds, int16_t* out, int max_frames);
 // Sample frames the SPU is currently holding for the frontend.
 int mds_audio_queued(MdsNds* nds);
+// Sound channels (bit n = channel n) left out of the audio the frontend
+// reads, and of nothing else: host state, not saved.
+void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);
+// A host tag on the geometry commands the console takes in while tag is
+// nonzero, carried to the polygons they begin; polygons whose tag shares
+// a bit with hidden are left out of what is drawn, and of nothing else.
+// Host state, not saved.
+void mds_set_gx_host_tag(MdsNds* nds, uint8_t tag);
+void mds_set_hidden_gx_host_tags(MdsNds* nds, uint8_t hidden);
+// Tag every polygon and queued geometry command the console holds now
+// with tag (after a state load, whose geometry came untagged), and the
+// commands sent from now until mds_set_gx_host_tag sets another; drop
+// the polygons of the picture already set up for drawing if tag is
+// hidden. The console's work is unchanged.
+void mds_tag_held_gx(MdsNds* nds, uint8_t tag);
 
 // Direct main-RAM aperture (4 MB in DS mode, mask 0x3FFFFF).
 uint8_t* mds_main_ram(MdsNds* nds, uint32_t* mask_out);
@@ -257,6 +272,9 @@ uint64_t mds_sys_timestamp(MdsNds* nds);
 // melonDS's ConsoleMemory for what a generation is.
 int32_t mds_state_save(MdsNds* nds, uint8_t* buf, uint32_t cap, uint32_t since, uint32_t* gen_out);
 int32_t mds_state_load(MdsNds* nds, const uint8_t* buf, uint32_t len, uint32_t since);
+// States loaded so far (mds_state_load successes), from 0 at creation:
+// host code that keeps state beside the console's sees a jump by it.
+uint64_t mds_state_loads(MdsNds* nds);
 
 // Copy of the cart's current save memory. Returns length (0 if none);
 // out may be null to query the length.
