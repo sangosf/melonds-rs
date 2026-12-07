@@ -33,6 +33,9 @@ struct MdsNds
     // Whether the embedder wants the JIT (mds_set_jit). A watch still
     // takes the console off it while one is set.
     bool jit = true;
+    // Whether the run under way is a prep frame (mds_set_render_prep):
+    // the display renderer's picture after it is not one anybody is shown.
+    bool prep = false;
 };
 
 // The host hooks, installed once by mds_set_host_vtable.

@@ -597,7 +597,11 @@ int mds_display_begin(MdsNds* w)
 
 void mds_display_end(MdsNds* w)
 {
-    if (w->nds->GPU.RenderEnabled)
+    // Not after a prep frame (a rollback's re-run of the tick before the
+    // presented one): its front buffer holds the frame before that, drawn
+    // while the console was dark, and with one frame of readback latency
+    // it would be the picture shown for the whole tick.
+    if (w->nds->GPU.RenderEnabled && !w->prep)
         read_back(w, *w->display);
     release();
 }

@@ -98,6 +98,9 @@ int mds_jit_built(void);
 // function of its inputs only for one choice: make it before the first
 // frame and keep it. Without the JIT built in this does nothing.
 void mds_set_jit(MdsNds* nds, int enabled);
+// Whether the console is running on the JIT right now (1) or on the
+// interpreter (0), for a host's diagnostics.
+int mds_jit_active(MdsNds* nds);
 // Which framebuffers the host shows: bit 0 top, bit 1 bottom. An engine
 // whose screen is not shown does not compose it.
 void mds_set_displayed_screens(MdsNds* nds, uint8_t screens);

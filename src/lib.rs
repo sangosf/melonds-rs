@@ -878,14 +878,23 @@ impl Nds {
         unsafe { melonds_sys::mds_set_render(self.ptr, enabled as i32) }
     }
 
-    /// With rendering on, mark the coming frames as only the one before
-    /// a shown frame: they run the 3D render the next frame displays (a
-    /// DS draws a frame's 3D during the frame before it) and skip their
-    /// own 2D compositing. For a rollback's re-run of the tick before the
-    /// presented one. Presentation only, like [`set_render`](Self::set_render):
-    /// the framebuffer of a prep frame is not meant to be looked at.
+    /// With rendering on, mark the coming frame run as only the one
+    /// before a shown frame: up to its frame swap it skips the 2D
+    /// compositing of the frame that ends there, which nobody is shown,
+    /// but still runs the 3D render the next frame displays (a DS draws
+    /// a frame's 3D during the frame before it); after the swap it draws
+    /// as usual, since a run is not frame-aligned and the rest of it is
+    /// the shown frame. For a rollback's re-run of the tick before the
+    /// presented one. Presentation only, like [`set_render`](Self::set_render);
+    /// the display renderer's picture is not read back after such a run.
     pub fn set_render_prep(&mut self, prep: bool) {
         unsafe { melonds_sys::mds_set_render_prep(self.ptr, prep as i32) }
+    }
+
+    /// Whether this console is running on the JIT right now, for a host's
+    /// diagnostics (see [`set_jit`](Self::set_jit)).
+    pub fn jit_active(&mut self) -> bool {
+        unsafe { melonds_sys::mds_jit_active(self.ptr) != 0 }
     }
 
     /// Run this console on the JIT (`true`, the default wherever it is

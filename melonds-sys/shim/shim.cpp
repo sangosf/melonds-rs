@@ -166,6 +166,7 @@ void mds_set_render(MdsNds* w, int enabled)
 void mds_set_render_prep(MdsNds* w, int prep)
 {
     w->nds->GPU.RenderPrepOnly = prep != 0;
+    w->prep = prep != 0;
 }
 
 int mds_jit_built(void)
@@ -175,6 +176,11 @@ int mds_jit_built(void)
 #else
     return 0;
 #endif
+}
+
+int mds_jit_active(MdsNds* w)
+{
+    return w->nds->IsJITEnabled() ? 1 : 0;
 }
 
 void mds_set_jit(MdsNds* w, int enabled)
