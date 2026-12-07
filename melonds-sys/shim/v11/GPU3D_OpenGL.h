@@ -50,6 +50,10 @@ public:
 
     void BindOutputTexture(int buffer) override;
 
+    // Draw once with every combination of program and state RenderFrame
+    // can use (see the definition). After SetRenderSettings.
+    void WarmUp() noexcept;
+
     static std::unique_ptr<GLRenderer> New() noexcept;
 private:
     // Used by New()

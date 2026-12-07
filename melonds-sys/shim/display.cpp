@@ -548,6 +548,7 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
     MdsDisplay& d = *w->display;
     if (!current(d))
         return 0;
+    bool created = false;
     if (d.kind != kind || !d.renderer)
     {
         w->nds->GPU.SetShadowRenderer(nullptr);
@@ -567,6 +568,7 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
         d.renderer = renderer.get();
         w->nds->GPU.SetShadowRenderer(std::move(renderer));
         d.kind = kind;
+        created = true;
     }
     // New settings, then whatever shaders they need, all of them now (1.1's
     // frontend compiles them before running the next frame): the compute
@@ -581,6 +583,10 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
         int current_step = 0, count = 0;
         r3d.ShaderCompileStep(current_step, count);
     }
+    // And have the driver build them for every state they are drawn with,
+    // which it otherwise does at the first frame that draws with it.
+    if (created && kind != 2)
+        static_cast<v11::GLRenderer&>(r3d).WarmUp();
     w->nds->GPU.ShadowMissedFrame = true;
     d.scale = scale;
     // The last frame shown stays until these settings have settled.

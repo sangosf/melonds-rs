@@ -368,6 +368,178 @@ void GLRenderer::SetRenderSettings(bool betterpolygons, int scale) noexcept
     //glLineWidth(1.5);
 }
 
+// An OpenGL driver (AMD's, at least) finishes building a program for the
+// state it is drawn with the first time it is drawn that way, and that
+// takes tens of milliseconds, hundreds on a slow machine: a match would
+// stop for it the first time something draws with a new combination
+// (an attack's translucent or shadow polygons, fog). So draw a small
+// triangle and a line once with each combination RenderFrame and
+// RenderSceneChunk can set, now, into the renderer's own buffers, which
+// the next frame clears. The states are theirs, path by path.
+void GLRenderer::WarmUp() noexcept
+{
+    // Untextured, at the top left: x | y << 16, z | w << 16, colour and
+    // alpha, texture coordinates, attributes.
+    u32 vtx[3][7] = {};
+    const u32 pos[3][2] = {{0, 0}, {4, 0}, {0, 4}};
+    for (int i = 0; i < 3; i++)
+    {
+        vtx[i][0] = pos[i][0] | (pos[i][1] << 16);
+        vtx[i][1] = 0x1000 | (0x1000 << 16);
+        vtx[i][2] = 0x1F1F1F | (31 << 24);
+    }
+    const u16 idx[5] = {0, 1, 2, 0, 1};
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, MainFramebuffer);
+    glViewport(0, 0, ScreenW, ScreenH);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_STENCIL_TEST);
+    glLineWidth(1.0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, TexMemID);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, TexPalMemID);
+
+    glBindBuffer(GL_ARRAY_BUFFER, VertexBufferID);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vtx), vtx);
+    glBindVertexArray(VertexArrayID);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(idx), idx);
+
+    struct Blend { bool On; GLenum EqAlpha, Src, Dst, SrcAlpha, DstAlpha; };
+    const Blend off {false, GL_MAX, GL_ONE, GL_ZERO, GL_ONE, GL_ONE};
+    // Translucency, with alpha blending on (DISP3DCNT bit 3) or off.
+    const Blend alpha {true, GL_MAX, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE};
+    const Blend noalpha {true, GL_MAX, GL_ONE, GL_ZERO, GL_ONE, GL_ONE};
+    // The final passes: edge marking, then fog (or fog alpha only).
+    const Blend edge {true, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE};
+    const Blend fog {true, GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_CONSTANT_COLOR, GL_ONE_MINUS_SRC_ALPHA};
+    const Blend fogalpha {true, GL_FUNC_ADD, GL_ZERO, GL_ONE, GL_CONSTANT_COLOR, GL_ONE_MINUS_SRC_ALPHA};
+
+    const GLboolean T = GL_TRUE, F = GL_FALSE;
+    struct Mask { GLboolean R, G, B, A; };
+    struct Stencil { GLenum Func, Fail, ZFail, ZPass; GLuint WriteMask; };
+    auto state = [&](GLuint prog, const Blend& b, Mask m0, Mask m1, GLboolean depthmask, GLenum depthfunc, const Stencil& st)
+    {
+        glUseProgram(prog);
+        if (b.On)
+        {
+            glEnable(GL_BLEND);
+            glBlendEquationSeparate(GL_FUNC_ADD, b.EqAlpha);
+            glBlendFuncSeparate(b.Src, b.Dst, b.SrcAlpha, b.DstAlpha);
+        }
+        else
+            glDisable(GL_BLEND);
+        glColorMaski(0, m0.R, m0.G, m0.B, m0.A);
+        glColorMaski(1, m1.R, m1.G, m1.B, m1.A);
+        glDepthMask(depthmask);
+        glDepthFunc(depthfunc);
+        glStencilFunc(st.Func, 0, 0xFF);
+        glStencilOp(st.Fail, st.ZFail, st.ZPass);
+        glStencilMask(st.WriteMask);
+    };
+    auto polygon = [&](GLenum prim)
+    {
+        if (prim == GL_LINES)
+            glDrawElements(GL_LINES, 2, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(3 * 2));
+        else
+            glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, nullptr);
+    };
+
+    const Mask all {T, T, T, T}, none {F, F, F, F};
+    // Opaque polygons (and the opaque pass of a translucent one with
+    // alpha 31) write their polygon ID.
+    const Stencil opaque {GL_ALWAYS, GL_KEEP, GL_KEEP, GL_REPLACE, 0xFF};
+    // Shadow masks, against the clear plane (pass 2) and the rest.
+    const Stencil mask2 {GL_EQUAL, GL_KEEP, GL_INVERT, GL_KEEP, 0x01};
+    const Stencil mask3 {GL_ALWAYS, GL_KEEP, GL_REPLACE, GL_KEEP, 0x80};
+    // Translucent polygons against the clear plane (pass 2), a shadow's
+    // test pass, then shadows' and the others' colour.
+    const Stencil trans2 {GL_EQUAL, GL_KEEP, GL_KEEP, GL_INVERT, 0xBF};
+    const Stencil shadow3 {GL_EQUAL, GL_KEEP, GL_KEEP, GL_ZERO, 0x80};
+    const Stencil shadowcolour3 {GL_EQUAL, GL_KEEP, GL_KEEP, GL_REPLACE, 0x7F};
+    const Stencil trans3 {GL_NOTEQUAL, GL_KEEP, GL_KEEP, GL_REPLACE, 0x7F};
+    // The clear plane, and the final passes.
+    const Stencil clear {GL_ALWAYS, GL_REPLACE, GL_REPLACE, GL_REPLACE, 0xFF};
+    const Stencil finalpass {GL_ALWAYS, GL_KEEP, GL_KEEP, GL_KEEP, 0};
+
+    struct Colour { const Blend* B; const Stencil* S; };
+    const Colour transcolour[] = {
+        // Pass 2: blending off, but on after a shadow has drawn.
+        {&off, &trans2}, {&alpha, &trans2}, {&noalpha, &trans2},
+        // Pass 3: shadows and the rest.
+        {&alpha, &shadowcolour3}, {&noalpha, &shadowcolour3},
+        {&alpha, &trans3}, {&noalpha, &trans3},
+    };
+
+    for (u32 w : {0u, u32(RenderFlag_WBuffer)})
+    {
+        for (GLenum prim : {GLenum(GL_TRIANGLES), GLenum(GL_LINES)})
+        {
+            for (GLenum depthfunc : {GLenum(GL_LESS), GLenum(GL_LEQUAL)})
+            {
+                // Opaque, with fog or not.
+                for (GLboolean f : {F, T})
+                {
+                    state(RenderShader[w], off, all, {T, T, f, F}, T, depthfunc, opaque);
+                    polygon(prim);
+                }
+                // Translucent: a shadow's test pass, then the colour, with
+                // fog or not and depth write or not.
+                state(RenderShader[w | RenderFlag_Trans], off, none, none, F, depthfunc, shadow3);
+                polygon(prim);
+                for (const Colour& c : transcolour)
+                    for (GLboolean f : {F, T})
+                        for (GLboolean depthmask : {F, T})
+                        {
+                            state(RenderShader[w | RenderFlag_Trans], *c.B, all, {F, F, f, F}, depthmask, depthfunc, *c.S);
+                            polygon(prim);
+                        }
+            }
+            // Shadow masks.
+            for (const Stencil* st : {&mask2, &mask3})
+            {
+                state(RenderShader[w | RenderFlag_ShadowMask], off, none, none, F, GL_LESS, *st);
+                polygon(prim);
+            }
+        }
+    }
+
+    // The clear plane and the final passes, over the whole screen.
+    glBindBuffer(GL_ARRAY_BUFFER, ClearVertexBufferID);
+    glBindVertexArray(ClearVertexArrayID);
+    state(ClearShaderPlain, off, all, all, T, GL_ALWAYS, clear);
+    glDrawArrays(GL_TRIANGLES, 0, 2*3);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, DepthBufferTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, AttrBufferTex);
+    state(FinalPassEdgeShader, edge, all, none, F, GL_ALWAYS, finalpass);
+    glDrawArrays(GL_TRIANGLES, 0, 2*3);
+    for (const Blend* b : {&fog, &fogalpha})
+    {
+        state(FinalPassFogShader, *b, all, none, F, GL_ALWAYS, finalpass);
+        glDrawArrays(GL_TRIANGLES, 0, 2*3);
+    }
+
+    // Build them all now, not at the first frame.
+    glFinish();
+
+    // As New() leaves things; RenderFrame sets the rest itself.
+    CurShaderID = -1;
+    glColorMaski(0, T, T, T, T);
+    glColorMaski(1, T, T, T, T);
+    glDepthMask(T);
+    glDepthFunc(GL_LESS);
+    glStencilMask(0xFF);
+    glEnable(GL_BLEND);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 
 void GLRenderer::SetupPolygon(GLRenderer::RendererPolygon* rp, Polygon* polygon) const
 {
