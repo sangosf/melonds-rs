@@ -147,6 +147,21 @@ void mds_display_set_target(MdsNds* nds, uint8_t* target, size_t len);
 // 1 a new frame, last written to the target, 2 a new frame, last written
 // to the renderer's own frame (mds_display_frame). With the frame's size.
 int mds_display_take(MdsNds* nds, uint32_t* width, uint32_t* height);
+// Shared images: memory the host's graphics API allocated and exported
+// (Win32 handles of dedicated, optimal-tiling RGBA8 images of
+// width x height, mem_size bytes each), to draw frames into on the GPU
+// instead of reading them back. Imported at the next frame; no handles
+// (count 0) drops them. The handles stay the caller's.
+int mds_display_share(MdsNds* nds, const uint64_t* handles, int count, uint64_t mem_size, uint32_t width,
+                      uint32_t height, int srgb);
+// 0 none, 1 waiting to be imported, 2 in use, -1 failed (frames are read
+// back).
+int mds_display_share_state(MdsNds* nds);
+// The slot the next frame is drawn into (-1: read it back). Used once:
+// a frame drawn into it clears it, and mds_display_take then returns 3
+// with the slot in mds_display_share_written, whole on the GPU.
+void mds_display_share_target(MdsNds* nds, int slot);
+int mds_display_share_written(MdsNds* nds);
 
 // Drain up to max_frames stereo sample pairs into out (interleaved L/R,
 // so out must hold 2*max_frames i16). Returns pairs written.

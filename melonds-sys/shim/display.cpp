@@ -183,6 +183,31 @@ struct MdsDisplay
     uint8_t* target = nullptr;
     size_t target_len = 0;
     int fresh = 0;
+
+    // Shared images (mds_display_share): memory the window's own graphics
+    // API made, imported here, so a frame goes from GPU to GPU. A frame
+    // is drawn into the slot the host names (share_target) instead of
+    // being read back, and waited for, so it is whole when the host is
+    // told. share_state: 0 none, 1 handles waiting to be imported (here,
+    // where the context is current), 2 in use, -1 failed.
+    static constexpr int kShareMax = 8;
+    int share_state = 0;
+    int share_count = 0;
+    uint64_t share_handles[kShareMax] = {};
+    uint64_t share_mem_size = 0;
+    uint32_t share_width = 0;
+    uint32_t share_height = 0;
+    bool share_srgb = false;
+    GLuint share_mem[kShareMax] = {};
+    GLuint share_tex[kShareMax] = {};
+    GLuint share_fbo[kShareMax] = {};
+    int share_target = -1;
+    // The slot the last frame went into, for mds_display_take (-1 none).
+    int share_written = -1;
+    GLuint share_prog = 0;
+    GLint share_src_loc = -1;
+    GLint share_from_loc = -1;
+    GLuint share_vao = 0;
 };
 
 // The scale a frame is read back at.
@@ -200,6 +225,256 @@ constexpr uint32_t kSettle = 3;
 
 namespace
 {
+
+// GL_EXT_memory_object(_win32), not in glad: loaded by hand.
+typedef void (APIENTRY* PFN_CreateMemoryObjects)(GLsizei, GLuint*);
+typedef void (APIENTRY* PFN_DeleteMemoryObjects)(GLsizei, const GLuint*);
+typedef void (APIENTRY* PFN_MemoryObjectParameteriv)(GLuint, GLenum, const GLint*);
+typedef void (APIENTRY* PFN_ImportMemoryWin32Handle)(GLuint, GLuint64, GLenum, void*);
+typedef void (APIENTRY* PFN_TexStorageMem2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, GLuint64);
+constexpr GLenum kHandleTypeOpaqueWin32 = 0x9587;
+constexpr GLenum kDedicatedMemoryObject = 0x9581;
+constexpr GLenum kTextureTiling = 0x9580;
+constexpr GLenum kOptimalTiling = 0x9584;
+
+struct MemoryObjectFns
+{
+    PFN_CreateMemoryObjects create = nullptr;
+    PFN_DeleteMemoryObjects destroy = nullptr;
+    PFN_MemoryObjectParameteriv param = nullptr;
+    PFN_ImportMemoryWin32Handle import = nullptr;
+    PFN_TexStorageMem2D storage = nullptr;
+    bool ok() const { return create && destroy && param && import && storage; }
+};
+
+bool has_extension(const char* name)
+{
+    GLint n = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+    for (GLint i = 0; i < n; i++)
+    {
+        const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i));
+        if (e && !strcmp(e, name))
+            return true;
+    }
+    return false;
+}
+
+const MemoryObjectFns& memory_object_fns()
+{
+    static MemoryObjectFns f;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        if (has_extension("GL_EXT_memory_object") && has_extension("GL_EXT_memory_object_win32"))
+        {
+            f.create = (PFN_CreateMemoryObjects)wglGetProcAddress("glCreateMemoryObjectsEXT");
+            f.destroy = (PFN_DeleteMemoryObjects)wglGetProcAddress("glDeleteMemoryObjectsEXT");
+            f.param = (PFN_MemoryObjectParameteriv)wglGetProcAddress("glMemoryObjectParameterivEXT");
+            f.import = (PFN_ImportMemoryWin32Handle)wglGetProcAddress("glImportMemoryWin32HandleEXT");
+            f.storage = (PFN_TexStorageMem2D)wglGetProcAddress("glTexStorageMem2DEXT");
+        }
+    }
+    return f;
+}
+
+void release_share(MdsDisplay& d)
+{
+    const MemoryObjectFns& f = memory_object_fns();
+    for (int i = 0; i < d.share_count; i++)
+    {
+        if (d.share_fbo[i])
+            glDeleteFramebuffers(1, &d.share_fbo[i]);
+        if (d.share_tex[i])
+            glDeleteTextures(1, &d.share_tex[i]);
+        if (d.share_mem[i] && f.ok())
+            f.destroy(1, &d.share_mem[i]);
+        d.share_fbo[i] = d.share_tex[i] = d.share_mem[i] = 0;
+    }
+}
+
+GLuint compile_shader(GLenum type, const char* src)
+{
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok)
+    {
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+// The copy into a shared image: texel for texel (the source is at the
+// output size already), red and blue swapped (the compositor keeps
+// melonDS's BGRA byte order), one screen per draw.
+bool share_program(MdsDisplay& d)
+{
+    if (d.share_prog)
+        return true;
+    static const char* vs =
+        "#version 150\n"
+        "void main() {\n"
+        "  vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);\n"
+        "  gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char* fs =
+        "#version 150\n"
+        "uniform sampler2D src;\n"
+        "uniform ivec2 from;\n"
+        "out vec4 color;\n"
+        "void main() {\n"
+        "  color = texelFetch(src, ivec2(gl_FragCoord.xy) + from, 0).bgra;\n"
+        "}\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f)
+    {
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        return false;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, v);
+    glAttachShader(prog, f);
+    glBindFragDataLocation(prog, 0, "color");
+    glLinkProgram(prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glDeleteProgram(prog);
+        return false;
+    }
+    d.share_prog = prog;
+    d.share_src_loc = glGetUniformLocation(prog, "src");
+    d.share_from_loc = glGetUniformLocation(prog, "from");
+    glGenVertexArrays(1, &d.share_vao);
+    return true;
+}
+
+// Import the handles the host gave (mds_display_share). On failure the
+// share is off for good on this display, and frames are read back.
+void import_share(MdsDisplay& d)
+{
+    const MemoryObjectFns& f = memory_object_fns();
+    if (!f.ok() || !share_program(d))
+    {
+        d.share_state = -1;
+        return;
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+    for (int i = 0; i < d.share_count; i++)
+    {
+        f.create(1, &d.share_mem[i]);
+        const GLint dedicated = GL_TRUE;
+        f.param(d.share_mem[i], kDedicatedMemoryObject, &dedicated);
+        f.import(d.share_mem[i], d.share_mem_size, kHandleTypeOpaqueWin32,
+                 reinterpret_cast<void*>(uintptr_t(d.share_handles[i])));
+        glGenTextures(1, &d.share_tex[i]);
+        glBindTexture(GL_TEXTURE_2D, d.share_tex[i]);
+        glTexParameteri(GL_TEXTURE_2D, kTextureTiling, kOptimalTiling);
+        f.storage(GL_TEXTURE_2D, 1, d.share_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, d.share_width, d.share_height,
+                  d.share_mem[i], 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &d.share_fbo[i]);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d.share_fbo[i]);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d.share_tex[i], 0);
+        const bool complete = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        if (!complete || glGetError() != GL_NO_ERROR)
+        {
+            release_share(d);
+            d.share_state = -1;
+            return;
+        }
+    }
+    // The handles were the host's to give; GL holds its own reference now.
+    d.share_state = 2;
+}
+
+// Draw the frame (in `src`, `out` times native, screens stacked with a
+// `gap`-line gap) into the target slot, side by side, and wait for it.
+// False when there is no usable slot: the frame is read back instead.
+bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
+{
+    if (d.share_state == 1)
+        import_share(d);
+    if (d.share_state != 2 || d.share_target < 0 || d.share_target >= d.share_count)
+        return false;
+    const uint32_t sw = 256 * out, sh = 192 * out;
+    if (d.share_width != sw * 2 || d.share_height != sh)
+        return false;
+    const int slot = d.share_target;
+    const bool settled = ++d.drawn >= kSettle;
+    if (!settled)
+        return true;
+
+    GLint prev_prog = 0, prev_vao = 0, prev_fbo = 0, prev_tex = 0, prev_active = 0;
+    GLint vp[4];
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    const GLboolean depth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean stencil = glIsEnabled(GL_STENCIL_TEST);
+    const GLboolean cull = glIsEnabled(GL_CULL_FACE);
+    const GLboolean srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d.share_fbo[slot]);
+    glUseProgram(d.share_prog);
+    glBindVertexArray(d.share_vao);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glUniform1i(d.share_src_loc, 0);
+    for (uint32_t screen = 0; screen < 2; screen++)
+    {
+        // Screen `screen` lands at x = screen * sw; its texels start at
+        // y = screen * (192 + gap) * out in the source.
+        glViewport(GLint(screen * sw), 0, GLsizei(sw), GLsizei(sh));
+        glUniform2i(d.share_from_loc, -GLint(screen * sw), GLint(screen * (192 + gap) * out));
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, GLuint(prev_tex));
+    glActiveTexture(GLenum(prev_active));
+    glBindVertexArray(GLuint(prev_vao));
+    glUseProgram(GLuint(prev_prog));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(prev_fbo));
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    if (blend) glEnable(GL_BLEND);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (stencil) glEnable(GL_STENCIL_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    if (srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+
+    // Whole before the host hears of it: the window samples it as soon as
+    // it is told, on another API that cannot wait on this one's fences.
+    GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glClientWaitSync(done, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+    glDeleteSync(done);
+    d.share_written = slot;
+    d.share_target = -1;
+    d.fresh = 3;
+    return true;
+}
 
 const wchar_t* kWindowClass = L"melonds_rs_display";
 
@@ -379,6 +654,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
     // The screens to read: in the compositor's output (2-line gap between
     // them), or shrunk to the readback scale in a work texture (no gap).
     GLuint read_fbo = d.fbo;
+    GLuint read_tex = tex;
     uint32_t gap = 2;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -422,6 +698,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
             }
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
             read_fbo = d.shrink_fbo[work];
+            read_tex = d.shrink_tex[work];
             glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
             gap = 0;
             cur = to;
@@ -430,6 +707,9 @@ void read_back(MdsNds* w, MdsDisplay& d)
         if (scissor)
             glEnable(GL_SCISSOR_TEST);
     }
+    // Into a shared image when the host gave one that fits: no readback.
+    if (share_write(d, read_tex, out, gap))
+        return;
     if (!d.pbo[0])
         glGenBuffers(MdsDisplay::kRing, d.pbo);
 
@@ -496,6 +776,15 @@ void read_back(MdsNds* w, MdsDisplay& d)
 
 void release_gl_objects(MdsDisplay& d)
 {
+    release_share(d);
+    if (d.share_prog)
+        glDeleteProgram(d.share_prog);
+    if (d.share_vao)
+        glDeleteVertexArrays(1, &d.share_vao);
+    d.share_prog = 0;
+    d.share_vao = 0;
+    if (d.share_state == 2)
+        d.share_state = 1;
     for (int i = 0; i < MdsDisplay::kRing; i++)
         if (d.fence[i])
             glDeleteSync(d.fence[i]);
@@ -659,9 +948,59 @@ int mds_display_take(MdsNds* w, uint32_t* width, uint32_t* height)
     MdsDisplay& d = *w->display;
     const int fresh = d.fresh;
     d.fresh = 0;
-    *width = d.width;
-    *height = d.height;
+    *width = fresh == 3 ? d.share_width : d.width;
+    *height = fresh == 3 ? d.share_height : d.height;
     return fresh;
+}
+
+int mds_display_share(MdsNds* w, const uint64_t* handles, int count, uint64_t mem_size, uint32_t width,
+                      uint32_t height, int srgb)
+{
+    if (!w->display)
+        return 0;
+    MdsDisplay& d = *w->display;
+    if (d.share_state == 2 || d.share_count)
+    {
+        // The old images go first; that needs the context.
+        if (current(d))
+        {
+            release_share(d);
+            release();
+        }
+        d.share_count = 0;
+    }
+    d.share_state = 0;
+    d.share_target = -1;
+    d.share_written = -1;
+    if (!handles || count <= 0)
+        return 1;
+    if (count > MdsDisplay::kShareMax)
+        return 0;
+    for (int i = 0; i < count; i++)
+        d.share_handles[i] = handles[i];
+    d.share_count = count;
+    d.share_mem_size = mem_size;
+    d.share_width = width;
+    d.share_height = height;
+    d.share_srgb = srgb != 0;
+    d.share_state = 1;
+    return 1;
+}
+
+int mds_display_share_state(MdsNds* w)
+{
+    return w->display ? w->display->share_state : 0;
+}
+
+void mds_display_share_target(MdsNds* w, int slot)
+{
+    if (w->display)
+        w->display->share_target = slot;
+}
+
+int mds_display_share_written(MdsNds* w)
+{
+    return w->display ? w->display->share_written : -1;
 }
 
 void mds_display_free(MdsNds* w)
@@ -698,6 +1037,23 @@ void mds_display_set_output_scale(MdsNds*, int) {}
 void mds_display_set_paced(MdsNds*, int) {}
 
 void mds_display_set_target(MdsNds*, uint8_t*, size_t) {}
+
+int mds_display_share(MdsNds*, const uint64_t*, int, uint64_t, uint32_t, uint32_t, int)
+{
+    return 0;
+}
+
+int mds_display_share_state(MdsNds*)
+{
+    return 0;
+}
+
+void mds_display_share_target(MdsNds*, int) {}
+
+int mds_display_share_written(MdsNds*)
+{
+    return -1;
+}
 
 int mds_display_take(MdsNds*, uint32_t*, uint32_t*)
 {

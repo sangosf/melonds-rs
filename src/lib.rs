@@ -415,6 +415,12 @@ struct DisplayFrames {
     retired: Vec<std::sync::Arc<Vec<u8>>>,
     /// The settings the renderer has, while it has some.
     applied: Option<DisplayRenderer>,
+    /// Shared images were given (see [`Nds::set_display_share`]).
+    share: bool,
+    /// The image the last frame went into, until taken.
+    share_written: Option<usize>,
+    /// A frame was read back since last asked.
+    read_back: bool,
 }
 
 impl DisplayFrames {
@@ -818,7 +824,16 @@ impl Nds {
         let lines = unsafe { melonds_sys::mds_run_frame(self.ptr) };
         unsafe { melonds_sys::mds_display_set_target(self.ptr, std::ptr::null_mut(), 0) };
         let (mut w, mut h) = (0u32, 0u32);
-        match unsafe { melonds_sys::mds_display_take(self.ptr, &mut w, &mut h) } {
+        let fresh = unsafe { melonds_sys::mds_display_take(self.ptr, &mut w, &mut h) };
+        match fresh {
+            3 => {
+                let slot = unsafe { melonds_sys::mds_display_share_written(self.ptr) };
+                d.share_written = usize::try_from(slot).ok();
+            }
+            1 | 2 => d.read_back = true,
+            _ => {}
+        }
+        match fresh {
             // Read into the lent buffer.
             1 => {
                 let pixels = std::mem::take(&mut d.next);
@@ -978,6 +993,61 @@ impl Nds {
     /// allows.
     pub fn set_display_paced(&mut self, paced: bool) {
         unsafe { melonds_sys::mds_display_set_paced(self.ptr, paced as i32) };
+    }
+
+    /// Draw frames into images the host's own graphics API made, on the
+    /// GPU, instead of reading them back; `None` reads them back again.
+    ///
+    /// `handles` are Win32 handles of exportable memory, one dedicated
+    /// allocation per image, each an optimal-tiling RGBA8 (`srgb`: sRGB)
+    /// image of `width` x `height` (the display frame's size: both screens
+    /// side by side) taking `mem_size` bytes. They stay the caller's and
+    /// must stay open while in use. A frame goes into the image named with
+    /// [`set_display_share_target`](Self::set_display_share_target), if
+    /// it fits; otherwise it is read back. `false`: not to be had here.
+    pub fn set_display_share(&mut self, images: Option<(&[u64], u64, u32, u32, bool)>) -> bool {
+        let ok = match images {
+            Some((handles, mem_size, width, height, srgb)) => unsafe {
+                melonds_sys::mds_display_share(
+                    self.ptr,
+                    handles.as_ptr(),
+                    handles.len() as i32,
+                    mem_size,
+                    width,
+                    height,
+                    srgb as i32,
+                ) != 0
+            },
+            None => unsafe { melonds_sys::mds_display_share(self.ptr, std::ptr::null(), 0, 0, 0, 0, 0) != 0 },
+        };
+        self.display.share = ok && images.is_some();
+        self.display.share_written = None;
+        ok
+    }
+
+    /// Where shared images stand: `None` when none are given (or the
+    /// display renderer that had them went), `Some(false)` when the
+    /// driver turned them down (frames are read back), `Some(true)` in use
+    /// or about to be.
+    pub fn display_share_state(&mut self) -> Option<bool> {
+        if !self.display.share {
+            return None;
+        }
+        Some(unsafe { melonds_sys::mds_display_share_state(self.ptr) } >= 0)
+    }
+
+    /// The image the next frame drawn goes into (`None`: read it back).
+    /// Used up by that frame.
+    pub fn set_display_share_target(&mut self, image: Option<usize>) {
+        unsafe { melonds_sys::mds_display_share_target(self.ptr, image.map_or(-1, |i| i as i32)) };
+    }
+
+    /// The image the newest frame went into since last asked, whole on
+    /// the GPU; and whether any frame was read back instead since then.
+    pub fn take_display_share_written(&mut self) -> (Option<usize>, bool) {
+        let r = (self.display.share_written.take(), self.display.read_back);
+        self.display.read_back = false;
+        r
     }
 
     /// The display renderer's last frame: RGBA8, both screens side by
