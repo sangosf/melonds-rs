@@ -320,9 +320,14 @@ fn pgo_flags(manifest_dir: &Path, out_dir: &Path, target_os: &str, target_arch: 
         Ok("generate") => vec!["-fprofile-instr-generate".into()],
         _ if target_os == "windows" && target_arch == "x86_64" && profile.exists() => {
             // CMake splits its flags on spaces, and a checkout path may
-            // have some: the flag names a copy in OUT_DIR instead.
-            let copy = out_dir.join("melonds.profdata");
-            std::fs::copy(&profile, &copy).expect("copy the PGO profile");
+            // have some: the flag names a copy in OUT_DIR instead. The
+            // copy is named after the profile's bytes, so a new profile
+            // changes the flags and CMake rebuilds the whole core (the
+            // build tracks neither the profile nor a copy at one path).
+            let bytes = std::fs::read(&profile).expect("read the PGO profile");
+            let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            let copy = out_dir.join(format!("melonds-{hash:016x}.profdata"));
+            std::fs::write(&copy, &bytes).expect("copy the PGO profile");
             vec![
                 format!("-fprofile-instr-use={}", copy.display().to_string().replace('\\', "/")),
                 // Functions changed since the profile was taken just go
