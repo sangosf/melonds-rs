@@ -9,6 +9,7 @@
 
 #include "instance.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -98,6 +99,10 @@ MdsNds* mds_nds_new_with_firmware_color(const uint8_t* rom, uint32_t rom_len, co
 
     wrapper->nds = wrapper->memory.Create(std::move(args), wrapper.get());
     wrapper->nds->GPU.OutputUnpackedBgr666 = true;
+    // For comparisons: MELONDS_PRESENT_FINISHED=0 hands frames over a
+    // run later, as before GPU::PresentFinished.
+    if (const char* e = getenv("MELONDS_PRESENT_FINISHED"))
+        wrapper->nds->GPU.PresentFinished = e[0] != '0';
     wrapper->nds->SetNDSCart(std::move(cart));
     return wrapper.release();
 }
@@ -165,8 +170,18 @@ void mds_set_render(MdsNds* w, int enabled)
 
 void mds_set_render_prep(MdsNds* w, int prep)
 {
-    w->nds->GPU.RenderPrepOnly = prep != 0;
+    auto& gpu = w->nds->GPU;
+    gpu.RenderPrepOnly = prep != 0;
     w->prep = prep != 0;
+    // The run after a prep run presents the frame it finishes when it
+    // ends in vblank (GPU::PresentBack), so the prep run need not draw
+    // the frame after its swap: all of the presented frame's lines come
+    // later. Runs are about one frame long and end near where the last
+    // one did; from VCount 200 a run that ended a few lines earlier still
+    // ends in vblank. Otherwise the prep run draws what follows its swap,
+    // as it does when frames are handed over a run later.
+    gpu.PrepWholeRun = prep != 0 && gpu.PresentFinished && gpu.VCount >= 200;
+    gpu.PrepSwapSeen = false;
 }
 
 int mds_jit_built(void)

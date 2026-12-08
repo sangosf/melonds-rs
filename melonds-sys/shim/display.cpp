@@ -359,7 +359,10 @@ void read_back(MdsNds* w, MdsDisplay& d)
         return;
     // The compositor's output for the frame just finished: 256 x (384+2)
     // at the scale, top screen first, then a 2-line gap, then the bottom.
-    d.renderer->R3D_().BindOutputTexture(d.renderer->Frames().FrontBuffer);
+    // In vblank that is the back buffer, put together at VCount 192 and
+    // swapped in only at the end of line 262 (GPU::PresentBack).
+    const int fb = d.renderer->Frames().FrontBuffer;
+    d.renderer->R3D_().BindOutputTexture(w->nds->GPU.PresentBack() ? fb ^ 1 : fb);
     GLint bound = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     glBindTexture(GL_TEXTURE_2D, 0);
