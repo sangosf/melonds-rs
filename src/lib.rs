@@ -1100,6 +1100,25 @@ impl Nds {
         unsafe { melonds_sys::mds_audio_queued(self.ptr).max(0) as usize }
     }
 
+    /// Remember what a savestate leaves out but frames run ahead would
+    /// change: the sound output's own state (the band-limited
+    /// synthesizers' held tails and the output ring's positions) and the
+    /// firmware's contents, which a game can write. For run-ahead:
+    /// checkpoint once the real frame's sound has been read, run ahead,
+    /// [`load_state`](Self::load_state) back, then
+    /// [`ahead_rewind`](Self::ahead_rewind): the frames run ahead then
+    /// leave no trace.
+    pub fn ahead_checkpoint(&mut self) {
+        unsafe { melonds_sys::mds_ahead_checkpoint(self.ptr) }
+    }
+
+    /// Put back what [`ahead_checkpoint`](Self::ahead_checkpoint) kept,
+    /// dropping the sound produced since and undoing firmware writes.
+    /// Once per checkpoint; does nothing without one.
+    pub fn ahead_rewind(&mut self) {
+        unsafe { melonds_sys::mds_ahead_rewind(self.ptr) }
+    }
+
     /// Leave sound channels out of the audio [`read_audio`](Self::read_audio)
     /// gives (bit n = channel n), and out of nothing else: the channels
     /// run, sound capture records and savestates hold just what they

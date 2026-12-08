@@ -235,6 +235,18 @@ int mds_audio_queued(MdsNds* w)
     return w->nds->SPU.GetOutputSize();
 }
 
+void mds_ahead_checkpoint(MdsNds* w)
+{
+    w->nds->SPU.CheckpointOutput();
+    w->nds->SPI.GetFirmwareMem()->CheckpointWrites();
+}
+
+void mds_ahead_rewind(MdsNds* w)
+{
+    w->nds->SPU.RewindOutput();
+    w->nds->SPI.GetFirmwareMem()->RewindWrites();
+}
+
 void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
 {
     w->nds->SPU.SetHostMuteMask(mask);

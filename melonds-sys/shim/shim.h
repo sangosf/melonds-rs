@@ -168,6 +168,8 @@ int mds_display_share_written(MdsNds* nds);
 int mds_audio_read(MdsNds* nds, int16_t* out, int max_frames);
 // Sample frames the SPU is currently holding for the frontend.
 int mds_audio_queued(MdsNds* nds);
+void mds_ahead_checkpoint(MdsNds* nds);
+void mds_ahead_rewind(MdsNds* nds);
 // Sound channels (bit n = channel n) left out of the audio the frontend
 // reads, and of nothing else: host state, not saved.
 void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);
