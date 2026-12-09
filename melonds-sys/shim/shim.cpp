@@ -430,6 +430,11 @@ void mds_set_traps(MdsNds* w, const uint32_t* addrs, uint32_t count, MdsTrapFn f
     apply_trap_gate(w);
 }
 
+void mds_set_max_slice(MdsNds* w, uint32_t cycles)
+{
+    w->nds->MaxSliceCycles = cycles < 16 ? 16 : (int32_t)cycles;
+}
+
 void mds_set_traps7(MdsNds* w, const uint32_t* addrs, uint32_t count, MdsTrapFn fn, void* userdata)
 {
     w->nds->ARM7.SetTraps(addrs, count, reinterpret_cast<melonDS::ARM::TrapFn>(fn), userdata);

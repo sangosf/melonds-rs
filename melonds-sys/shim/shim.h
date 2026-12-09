@@ -246,6 +246,9 @@ uint32_t mds_arm7_reg(MdsNds* nds, uint32_t i);
 void mds_arm7_set_reg(MdsNds* nds, uint32_t i, uint32_t val);
 int mds_arm7_thumb(MdsNds* nds);
 void mds_arm7_jump(MdsNds* nds, uint32_t addr);
+// The longest ARM9 slice ahead of the ARM7, in system cycles (256 by
+// default; not saved in savestates).
+void mds_set_max_slice(MdsNds* nds, uint32_t cycles);
 void mds_set_traps7(MdsNds* nds, const uint32_t* addrs, uint32_t count, MdsTrapFn fn, void* userdata);
 
 // Fire `fn` when either processor READS any of `count` data addresses —

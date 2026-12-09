@@ -627,6 +627,16 @@ impl Nds {
         self.traps = (!addrs.is_empty()).then_some(table);
     }
 
+    /// The longest the ARM9 runs ahead of the ARM7 in one slice of the
+    /// main loop, in system cycles: 256 unless set. Longer slices cost
+    /// less to run and interleave the two CPUs more coarsely, so the
+    /// same inputs make a different match — two consoles that must
+    /// agree on one must use the same value. Host state: savestates
+    /// don't carry it.
+    pub fn set_max_slice_cycles(&mut self, cycles: u32) {
+        unsafe { melonds_sys::mds_set_max_slice(self.ptr, cycles) }
+    }
+
     /// [`set_traps`](Self::set_traps), but for the ARM7 — where the
     /// platform code the game leans on actually runs: the sound engine,
     /// the wireless stack, the cartridge backup server. A walk that has
