@@ -38,7 +38,18 @@ struct MdsNds
     bool prep = false;
     // How many states this console has loaded (mds_state_loads).
     uint64_t loads = 0;
+    // Where the frames' time went, since the last mds_take_frame_stats:
+    // see there.
+    uint64_t stat_run_ns = 0;
+    uint64_t stat_drawn_run_ns = 0;
+    uint64_t stat_present_ns = 0;
+    uint64_t stat_gpu_wait_ns = 0;
+    uint64_t stat_frames = 0;
+    uint64_t stat_drawn = 0;
 };
+
+// A steady clock in nanoseconds, for the frame stats.
+uint64_t mds_now_ns();
 
 // The host hooks, installed once by mds_set_host_vtable.
 extern MdsHostVtable g_host;

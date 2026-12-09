@@ -9,6 +9,7 @@
 
 #include "instance.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -132,14 +133,45 @@ void mds_boot(MdsNds* w)
     w->nds->Start();
 }
 
+uint64_t mds_now_ns()
+{
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+}
+
 uint32_t mds_run_frame(MdsNds* w)
 {
     // With a display renderer, its context is current for the frame.
+    const bool drawn = w->nds->GPU.RenderEnabled;
+    const uint64_t t0 = mds_now_ns();
     bool display = mds_display_begin(w) != 0;
     uint32_t lines = w->nds->RunFrame();
+    const uint64_t t1 = mds_now_ns();
     if (display)
         mds_display_end(w);
+    const uint64_t t2 = mds_now_ns();
+    w->stat_frames++;
+    w->stat_run_ns += t1 - t0;
+    if (drawn)
+    {
+        w->stat_drawn++;
+        w->stat_drawn_run_ns += t1 - t0;
+        w->stat_present_ns += t2 - t1;
+    }
     return lines;
+}
+
+void mds_take_frame_stats(MdsNds* w, uint64_t* out)
+{
+    out[0] = w->stat_frames;
+    out[1] = w->stat_run_ns;
+    out[2] = w->stat_drawn;
+    out[3] = w->stat_drawn_run_ns;
+    out[4] = w->stat_present_ns;
+    out[5] = w->stat_gpu_wait_ns;
+    w->stat_frames = w->stat_run_ns = w->stat_drawn = w->stat_drawn_run_ns = 0;
+    w->stat_present_ns = w->stat_gpu_wait_ns = 0;
 }
 
 void mds_set_keys(MdsNds* w, uint32_t keys)

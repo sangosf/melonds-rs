@@ -150,6 +150,8 @@ struct MdsDisplay
     // Frames come at the pace they are watched (see
     // mds_display_set_paced): at most one frame of GPU work queued.
     bool paced = true;
+    // Time spent in timed_wait since mds_display_end last took it.
+    uint64_t gpu_wait_ns = 0;
     // The shrinking's two work textures, used in turn.
     GLuint shrink_tex[2] = {};
     GLuint shrink_fbo[2] = {};
@@ -402,6 +404,14 @@ void import_share(MdsDisplay& d)
 // Draw the frame (in `src`, `out` times native, screens stacked with a
 // `gap`-line gap) into the target slot, side by side, and wait for it.
 // False when there is no usable slot: the frame is read back instead.
+// A blocking wait for the GPU, its time counted (mds_take_frame_stats).
+void timed_wait(MdsDisplay& d, GLsync sync)
+{
+    const uint64_t t0 = mds_now_ns();
+    glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+    d.gpu_wait_ns += mds_now_ns() - t0;
+}
+
 bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
 {
     if (d.share_state == 1)
@@ -468,7 +478,7 @@ bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
     // Whole before the host hears of it: the window samples it as soon as
     // it is told, on another API that cannot wait on this one's fences.
     GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glClientWaitSync(done, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+    timed_wait(d, done);
     glDeleteSync(done);
     d.share_written = slot;
     d.share_target = -1;
@@ -721,7 +731,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
         const int prev = (d.next + MdsDisplay::kRing - 1) % MdsDisplay::kRing;
         if (d.paced && d.fence[prev])
         {
-            glClientWaitSync(d.fence[prev], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+            timed_wait(d, d.fence[prev]);
             collect(d, prev);
         }
     }
@@ -729,7 +739,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
     int slot = d.next;
     if (d.fence[slot])
     {
-        glClientWaitSync(d.fence[slot], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        timed_wait(d, d.fence[slot]);
         collect(d, slot);
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo[slot]);
@@ -901,6 +911,8 @@ void mds_display_end(MdsNds* w)
     // it would be the picture shown for the whole tick.
     if (w->nds->GPU.RenderEnabled && !w->prep)
         read_back(w, *w->display);
+    w->stat_gpu_wait_ns += w->display->gpu_wait_ns;
+    w->display->gpu_wait_ns = 0;
     release();
 }
 

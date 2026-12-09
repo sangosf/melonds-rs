@@ -32,6 +32,23 @@ pub mod keys {
 pub const SCREEN_WIDTH: usize = 256;
 pub const SCREEN_HEIGHT: usize = 192;
 
+/// Where a console's frames spent their time ([`Nds::take_frame_stats`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    /// Frames run, and their time in the core.
+    pub frames: u64,
+    pub run_ns: u64,
+    /// Of them, frames drawn, and the drawn ones' time in the core
+    /// (emulation, the 2D drawing, handing the 3D to the GPU).
+    pub drawn: u64,
+    pub drawn_run_ns: u64,
+    /// The drawn ones' time presenting after the core (the display
+    /// renderer's composing and hand-over to the window), and the part of
+    /// it spent waiting for the GPU to finish.
+    pub present_ns: u64,
+    pub gpu_wait_ns: u64,
+}
+
 /// One pixel from the DS's completed display compositor, before a host
 /// expands its six-bit color channels for an ordinary eight-bit surface.
 ///
@@ -1285,6 +1302,21 @@ impl Nds {
     /// handler's `Nds` reads the console's count, not a copy).
     pub fn loads(&mut self) -> u64 {
         unsafe { melonds_sys::mds_state_loads(self.ptr) }
+    }
+
+    /// Where this console's frames spent their time since the last call,
+    /// which starts the counts over.
+    pub fn take_frame_stats(&mut self) -> FrameStats {
+        let mut out = [0u64; 6];
+        unsafe { melonds_sys::mds_take_frame_stats(self.ptr, out.as_mut_ptr()) };
+        FrameStats {
+            frames: out[0],
+            run_ns: out[1],
+            drawn: out[2],
+            drawn_run_ns: out[3],
+            present_ns: out[4],
+            gpu_wait_ns: out[5],
+        }
     }
 
     pub fn load_state(&mut self, buf: &[u8]) -> Result<(), Error> {

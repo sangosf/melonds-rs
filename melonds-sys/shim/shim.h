@@ -293,6 +293,15 @@ int32_t mds_state_load(MdsNds* nds, const uint8_t* buf, uint32_t len, uint32_t s
 // host code that keeps state beside the console's sees a jump by it.
 uint64_t mds_state_loads(MdsNds* nds);
 
+// Where this console's frames spent their time since the last call,
+// which starts the counts over: out[0] frames run, out[1] their time in
+// the core (ns); out[2] of them drawn, out[3] the drawn ones' time in
+// the core (emulation, the 2D drawing and handing the 3D to the GPU),
+// out[4] their time presenting after it (the display renderer's
+// composing and hand-over to the window), out[5] the part of that
+// spent waiting for the GPU to finish. `out` holds 6.
+void mds_take_frame_stats(MdsNds* nds, uint64_t* out);
+
 // Copy of the cart's current save memory. Returns length (0 if none);
 // out may be null to query the length.
 uint32_t mds_save_read(MdsNds* nds, uint8_t* out, uint32_t cap);
