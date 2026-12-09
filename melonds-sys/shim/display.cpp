@@ -898,8 +898,22 @@ int mds_set_display_renderer(MdsNds* w, int kind, int scale, int hires_coordinat
     return 1;
 }
 
+// MDS_NO_SKIP_DARK_CURRENT=1 makes the context current for dark frames
+// too, as before. For A/B runs.
+static const bool SkipDarkCurrent = [] {
+    const char* v = getenv("MDS_NO_SKIP_DARK_CURRENT");
+    return !(v && v[0] && v[0] != '0');
+}();
+
 int mds_display_begin(MdsNds* w)
 {
+    // A dark frame (a rollback's re-run, a hidden console) never calls
+    // into the display: every shadow call the GPU makes that reaches GL
+    // is gated on RenderEnabled, and mds_display_end, which reads back,
+    // is skipped when this says 0. So the context switch, a driver call
+    // that costs ~0.1 ms, buys it nothing.
+    if (SkipDarkCurrent && !w->nds->GPU.RenderEnabled)
+        return 0;
     return w->display && w->display->renderer && current(*w->display) ? 1 : 0;
 }
 
