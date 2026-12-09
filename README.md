@@ -1,5 +1,7 @@
 # melonds-rs
 
+> This is [Sango](https://github.com/sangosf/sango)'s fork of [tangobattle/melonds-rs](https://github.com/tangobattle/melonds-rs). All credit for the original work goes to its authors; Sango's changes are the commits on top of its history.
+
 Rust bindings to the [melonDS](https://github.com/melonDS-emu/melonDS) Nintendo
 DS core, shaped for deterministic multi-instance embedding (tango's DS netplay
 engine).
