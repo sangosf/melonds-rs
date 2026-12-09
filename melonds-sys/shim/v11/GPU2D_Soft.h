@@ -47,6 +47,42 @@ private:
 
     u32 NumSprites[2];
 
+    // v11: the fast paths (on unless MDS_NO_V11_FAST2D=1), ported from
+    // the fork's own software 2D renderer. Every one of them leaves the
+    // framebuffer the compositor reads exactly as 1.1's code does.
+    //
+    // Per engine, for the sprites DrawSprites last drew: the BG
+    // priorities their opaque pixels can have (a superset), whether any
+    // of them can force blending (semi-transparent or bitmap), and the
+    // union of their clamped x spans. InterleaveSprites skips a priority
+    // with no sprite and walks only the span.
+    u32 SpritePrioOnLine[2] {};
+    bool SpriteBlendOnLine[2] {};
+    s32 SpriteXMin[2] {256, 256}, SpriteXMax[2] {};
+    // Per engine and line, per BG priority: the sprites DrawSprites would
+    // accept on that line (enabled, on screen horizontally, covering the
+    // line), a pure function of the engine's OAM half. Rebuilt whenever
+    // that half differs from OAMCopy; checked before every line, so a
+    // write between lines is seen at the next one. Lets a line walk the
+    // set bits, in 1.1's order (priority 3 to 0, sprite 127 to 0),
+    // instead of 4 x 128 entries.
+    u64 SpriteLineMask[2][192][4][2];
+    alignas(8) u8 OAMCopy[2][0x400];
+    bool SpriteLineMaskValid[2] {};
+    void BuildSpriteLineMask(u32 num);
+
+    // Set for the line being drawn: whether ColorComposite is the
+    // identity for every pixel the line can have (see DrawScanline_BGOBJ),
+    // and whether no window is on (WindowMask all ones).
+    bool CompositeIdentity = false;
+    bool WindowsIdle = false;
+
+    void DrawSprites_Fast(u32 line);
+    template<bool push2, bool push3> void DrawBG_Text_Fast(u32 line, u32 bgnum);
+    template<bool push2, bool push3> void InterleaveSprites_Fast(u32 prio);
+    void DrawBG_3D_Fast();
+    void Composite_Fast();
+
     u8* CurBGXMosaicTable;
     array2d<u8, 16, 256> MosaicTable = []() constexpr
     {
@@ -139,6 +175,7 @@ private:
     void InterleaveSprites(u32 prio);
     template<bool window> void DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheight, u32 width, u32 height, s32 xpos, s32 ypos);
     template<bool window> void DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos, s32 ypos);
+    template<bool window> void DrawSprite_Normal_Fast(u32 num, u32 width, u32 height, s32 xpos, s32 ypos);
 
     void DoCapture(u32 line, u32 width);
 };

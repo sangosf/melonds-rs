@@ -91,8 +91,12 @@ public:
 
     void VBlank() override
     {
+        if (Hash2D)
+            hash_2d();
         // The frame's 2D is all drawn: put it together with the 3D.
         R3D->Blit(Out);
+        if (AfterBlit)
+            AfterBlit(AfterBlitCtx, Out.FrontBuffer ^ 1);
     }
 
     void VBlankEnd() override
@@ -118,8 +122,36 @@ public:
     bool NeedsShaderCompile() override { return R3D->NeedsShaderCompile(); }
     void ShaderCompileStep(int& current, int& count) override { R3D->ShaderCompileStep(current, count); }
 
+    // Called after each compose with the compositor output it drew into
+    // (early_share), while the display has it set for a run.
+    void (*AfterBlit)(void*, int) = nullptr;
+    void* AfterBlitCtx = nullptr;
+
 private:
     static constexpr size_t kFbSize = (256*3 + 1) * 192;
+
+    // MDS_HASH2D=<file>: a check on the software 2D, for changes to it
+    // that must not change a pixel. At every vblank a frame is composed,
+    // one line is appended with a hash of each of the two 2D framebuffers
+    // the compositor is about to read (all 769 words of every line).
+    static FILE* Hash2D;
+    void hash_2d()
+    {
+        const int back = Out.FrontBuffer ^ 1;
+        uint64_t h[2];
+        for (int e = 0; e < 2; e++)
+        {
+            const u32* p = Out.Framebuffer[back][e].get();
+            uint64_t x = 0xcbf29ce484222325ull;
+            for (size_t i = 0; i < kFbSize; i++)
+                x = (x ^ p[i]) * 0x100000001b3ull;
+            h[e] = x;
+        }
+        // Tagged with the display: consoles on other threads interleave.
+        fprintf(Hash2D, "%p %016llx %016llx\n", static_cast<void*>(this), (unsigned long long)h[0],
+                (unsigned long long)h[1]);
+        fflush(Hash2D);
+    }
 
     void Sync()
     {
@@ -132,6 +164,11 @@ private:
     v11::GPU2D::Unit UnitA, UnitB;
     v11::Frames Out;
 };
+
+FILE* V11Display::Hash2D = []() -> FILE* {
+    const char* path = getenv("MDS_HASH2D");
+    return path && *path ? fopen(path, "w") : nullptr;
+}();
 
 }
 
@@ -210,6 +247,12 @@ struct MdsDisplay
     GLint share_src_loc = -1;
     GLint share_from_loc = -1;
     GLuint share_vao = 0;
+    // The early share (early_share): the frame drawn into the target slot
+    // right at the compose, fenced and flushed, and the compositor output
+    // it came from. Lives within one run; mds_display_end waits on it.
+    GLsync early_fence = nullptr;
+    int early_buffer = -1;
+    int early_slot = -1;
 };
 
 // The scale a frame is read back at.
@@ -412,7 +455,10 @@ void timed_wait(MdsDisplay& d, GLsync sync)
     d.gpu_wait_ns += mds_now_ns() - t0;
 }
 
-bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
+// With `early` (early_share) the frame only counts as drawn when it is
+// shown (read_back), so an unsettled one is left to read_back, and the
+// fence is kept for read_back to wait on.
+bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap, bool early = false)
 {
     if (d.share_state == 1)
         import_share(d);
@@ -422,8 +468,12 @@ bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
     if (d.share_width != sw * 2 || d.share_height != sh)
         return false;
     const int slot = d.share_target;
-    const bool settled = ++d.drawn >= kSettle;
-    if (!settled)
+    if (early)
+    {
+        if (d.drawn + 1 < kSettle)
+            return false;
+    }
+    else if (++d.drawn < kSettle)
         return true;
 
     GLint prev_prog = 0, prev_vao = 0, prev_fbo = 0, prev_tex = 0, prev_active = 0;
@@ -439,6 +489,11 @@ bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
     const GLboolean stencil = glIsEnabled(GL_STENCIL_TEST);
     const GLboolean cull = glIsEnabled(GL_CULL_FACE);
     const GLboolean srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    // The classic 3D renderer can leave draw buffer 0's color writes off
+    // (a shadow mask polygon last, no fog or edge pass after it).
+    GLboolean mask[4];
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
@@ -474,10 +529,23 @@ bool share_write(MdsDisplay& d, GLuint src, uint32_t out, uint32_t gap)
     if (stencil) glEnable(GL_STENCIL_TEST);
     if (cull) glEnable(GL_CULL_FACE);
     if (srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
 
     // Whole before the host hears of it: the window samples it as soon as
     // it is told, on another API that cannot wait on this one's fences.
     GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (early)
+    {
+        // Sent now, so the GPU does it while the console runs the rest of
+        // the frame; a later compose in the same run replaces it (the GPU
+        // does commands in order, so the newer fence covers both).
+        if (d.early_fence)
+            glDeleteSync(d.early_fence);
+        d.early_fence = done;
+        d.early_slot = slot;
+        glFlush();
+        return true;
+    }
     timed_wait(d, done);
     glDeleteSync(done);
     d.share_written = slot;
@@ -634,38 +702,29 @@ void collect(MdsDisplay& d, int slot)
     d.fence[slot] = nullptr;
 }
 
-// Queue the frame just drawn for readback, then take the newest one the
-// GPU has finished. Nothing here waits for the GPU unless the ring is
-// full, so the picture shown is usually the previous frame's: the GPU
-// runs a frame behind the emulation, as it does in melonDS's own window.
-void read_back(MdsNds* w, MdsDisplay& d)
+// The picture of compositor output `buffer` as read_back and share_write
+// take it: in the compositor's output (2-line gap between the screens),
+// or shrunk to the readback scale in a work texture (no gap). Leaves the
+// read framebuffer bound to it. False when there is no output texture.
+bool picture_source(MdsDisplay& d, int buffer, GLuint& read_fbo, GLuint& read_tex, uint32_t& gap)
 {
-    if (!d.renderer)
-        return;
-    // The compositor's output for the frame just finished: 256 x (384+2)
-    // at the scale, top screen first, then a 2-line gap, then the bottom.
-    // In vblank that is the back buffer, put together at VCount 192 and
-    // swapped in only at the end of line 262 (GPU::PresentBack).
-    const int fb = d.renderer->Frames().FrontBuffer;
-    d.renderer->R3D_().BindOutputTexture(w->nds->GPU.PresentBack() ? fb ^ 1 : fb);
+    d.renderer->R3D_().BindOutputTexture(buffer);
     GLint bound = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     glBindTexture(GL_TEXTURE_2D, 0);
     GLuint tex = GLuint(bound);
     if (!tex)
-        return;
+        return false;
     const uint32_t out = out_scale_of(d);
-    const uint32_t sw = 256 * out, sh = 192 * out;
-    const size_t size = size_t(sw) * sh * 4 * 2;
 
     if (!d.fbo)
         glGenFramebuffers(1, &d.fbo);
 
     // The screens to read: in the compositor's output (2-line gap between
     // them), or shrunk to the readback scale in a work texture (no gap).
-    GLuint read_fbo = d.fbo;
-    GLuint read_tex = tex;
-    uint32_t gap = 2;
+    read_fbo = d.fbo;
+    read_tex = tex;
+    gap = 2;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d.fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     if (out < uint32_t(d.scale))
@@ -717,6 +776,89 @@ void read_back(MdsNds* w, MdsDisplay& d)
         if (scissor)
             glEnable(GL_SCISSOR_TEST);
     }
+    return true;
+}
+
+// MDS_NO_EARLY_SHARE=1 draws a shared frame only at mds_display_end, as
+// before. For A/B runs.
+static const bool EarlyShare = [] {
+    const char* v = getenv("MDS_NO_EARLY_SHARE");
+    return !(v && v[0] && v[0] != '0');
+}();
+
+// Right after the compose (V11Display::AfterBlit, set for a run that
+// presents into a shared image): the frame into the target slot now, with
+// a fence, and flushed. read_back used to do this at the end of the run,
+// behind the next frame's 3D (kicked at VCount 215), and then wait for
+// all of it; now the GPU does it while the console runs the rest of the
+// frame, and read_back waits only for what is left of it. The same
+// picture, the same slot: only when the GPU does it changes. The 3D
+// renderer's GL state is left as it was.
+void early_share(void* ctx, int buffer)
+{
+    MdsDisplay& d = *static_cast<MdsDisplay*>(ctx);
+    // Only the newest compose's share counts (a fence left from an older
+    // one is replaced or dropped).
+    d.early_buffer = -1;
+    if (!d.renderer)
+        return;
+    GLint read = 0, draw = 0, active = 0, tex = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    GLuint read_fbo = 0, read_tex = 0;
+    uint32_t gap = 0;
+    if (picture_source(d, buffer, read_fbo, read_tex, gap) &&
+        share_write(d, read_tex, out_scale_of(d), gap, true))
+        d.early_buffer = buffer;
+    glActiveTexture(GLenum(active));
+    glBindTexture(GL_TEXTURE_2D, GLuint(tex));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+}
+
+// Queue the frame just drawn for readback, then take the newest one the
+// GPU has finished. Nothing here waits for the GPU unless the ring is
+// full, so the picture shown is usually the previous frame's: the GPU
+// runs a frame behind the emulation, as it does in melonDS's own window.
+void read_back(MdsNds* w, MdsDisplay& d)
+{
+    if (!d.renderer)
+        return;
+    // The compositor's output for the frame just finished: 256 x (384+2)
+    // at the scale, top screen first, then a 2-line gap, then the bottom.
+    // In vblank that is the back buffer, put together at VCount 192 and
+    // swapped in only at the end of line 262 (GPU::PresentBack).
+    const int fb = d.renderer->Frames().FrontBuffer;
+    const int buffer = w->nds->GPU.PresentBack() ? fb ^ 1 : fb;
+    if (d.early_fence)
+    {
+        GLsync f = d.early_fence;
+        d.early_fence = nullptr;
+        if (buffer == d.early_buffer)
+        {
+            // Already in the slot (early_share): only its end to wait for.
+            ++d.drawn;
+            timed_wait(d, f);
+            glDeleteSync(f);
+            d.share_written = d.early_slot;
+            d.share_target = -1;
+            d.fresh = 3;
+            // What was queued after it (the next frame's 3D) starts now.
+            glFlush();
+            return;
+        }
+        // Another frame is the one shown: drawn into the slot again below.
+        glDeleteSync(f);
+    }
+    GLuint read_fbo = 0, read_tex = 0;
+    uint32_t gap = 0;
+    if (!picture_source(d, buffer, read_fbo, read_tex, gap))
+        return;
+    const uint32_t out = out_scale_of(d);
+    const uint32_t sw = 256 * out, sh = 192 * out;
+    const size_t size = size_t(sw) * sh * 4 * 2;
     // Into a shared image when the host gave one that fits: no readback.
     if (share_write(d, read_tex, out, gap))
         return;
@@ -798,6 +940,9 @@ void release_gl_objects(MdsDisplay& d)
     for (int i = 0; i < MdsDisplay::kRing; i++)
         if (d.fence[i])
             glDeleteSync(d.fence[i]);
+    if (d.early_fence)
+        glDeleteSync(d.early_fence);
+    d.early_fence = nullptr;
     if (d.pbo[0])
         glDeleteBuffers(MdsDisplay::kRing, d.pbo);
     if (d.fbo)
@@ -914,7 +1059,16 @@ int mds_display_begin(MdsNds* w)
     // that costs ~0.1 ms, buys it nothing.
     if (SkipDarkCurrent && !w->nds->GPU.RenderEnabled)
         return 0;
-    return w->display && w->display->renderer && current(*w->display) ? 1 : 0;
+    if (!(w->display && w->display->renderer && current(*w->display)))
+        return 0;
+    // A run whose frame is presented into a shared image: drawn into it
+    // right at the compose (early_share). Not for a prep run, whose
+    // frame is never shown.
+    MdsDisplay& d = *w->display;
+    const bool early = EarlyShare && w->nds->GPU.RenderEnabled && !w->prep && d.share_state > 0;
+    d.renderer->AfterBlit = early ? early_share : nullptr;
+    d.renderer->AfterBlitCtx = early ? &d : nullptr;
+    return 1;
 }
 
 void mds_display_end(MdsNds* w)
@@ -925,6 +1079,15 @@ void mds_display_end(MdsNds* w)
     // it would be the picture shown for the whole tick.
     if (w->nds->GPU.RenderEnabled && !w->prep)
         read_back(w, *w->display);
+    MdsDisplay& d = *w->display;
+    if (d.renderer)
+        d.renderer->AfterBlit = nullptr;
+    if (d.early_fence)
+    {
+        // Not taken by read_back (a share that went unused).
+        glDeleteSync(d.early_fence);
+        d.early_fence = nullptr;
+    }
     w->stat_gpu_wait_ns += w->display->gpu_wait_ns;
     w->display->gpu_wait_ns = 0;
     release();

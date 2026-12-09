@@ -95,13 +95,14 @@ fn main() {
         .map(|features| features.split(',').any(|f| f == "crt-static"))
         .unwrap_or(false);
 
+    let pgo = if clang.is_some() { vec![] } else { pgo_flags(&manifest_dir, &out_dir, &target_os, &target_arch) };
     let build_dir = if let Some(clang) = &clang {
         build_core_windows(&out_dir, &melonds_dir, jit, clang, crt_static)
     } else {
-        build_core_unix(&melonds_dir, jit, &pgo_flags(&manifest_dir, &out_dir, &target_os, &target_arch))
+        build_core_unix(&melonds_dir, jit, &pgo)
     };
 
-    compile_shim(&manifest_dir, &melonds_dir, jit, clang.as_ref(), crt_static);
+    compile_shim(&manifest_dir, &melonds_dir, jit, clang.as_ref(), crt_static, &shim_pgo(&pgo));
     emit_link_directives(&build_dir, &target_os);
 
     bindgen::Builder::default()
@@ -301,6 +302,10 @@ fn wasm32_builtins_dir(sdk: &Path) -> Option<PathBuf> {
 /// Compiler flags for the core from `pgo/melonds.profdata`: a profile
 /// of the headless rollback benchmark (tango-gamesupport-sf3's
 /// `rollback_cost`), which makes the interpreter ~12% faster per frame.
+/// It covers the shim too (see `shim_pgo`): one merged profile of the
+/// software display (3000 ticks, lags 0/3/5) and of the OpenGL display
+/// renderers (RC_GL=compute:3 and classic:3 with shared images, 1500
+/// ticks, lags 0/3).
 /// The optimizer only lays the same code out differently, so the
 /// console's behaviour is unchanged. The profile's format belongs to
 /// the clang that wrote it, Sango's llvm-mingw, so only that build
@@ -338,6 +343,18 @@ fn pgo_flags(manifest_dir: &Path, out_dir: &Path, target_os: &str, target_arch: 
             ]
         }
         _ => vec![],
+    }
+}
+
+/// The shim gets the core's PGO flags too: the profile run goes through
+/// it (the display renderer's 2D and 3D, the frame loop), and one merged
+/// profile covers both. MELONDS_SHIM_PGO=0 leaves the shim out (the core
+/// keeps its flags), to measure what the profile does for it.
+fn shim_pgo(core: &[String]) -> Vec<String> {
+    println!("cargo:rerun-if-env-changed=MELONDS_SHIM_PGO");
+    match std::env::var("MELONDS_SHIM_PGO").as_deref() {
+        Ok("0") => vec![],
+        _ => core.to_vec(),
     }
 }
 
@@ -474,6 +491,7 @@ fn compile_shim(
     jit: bool,
     clang: Option<&Clang>,
     crt_static: bool,
+    pgo: &[String],
 ) {
     let mut shim = cc::Build::new();
     shim.cpp(true)
@@ -482,6 +500,9 @@ fn compile_shim(
         .include(melonds_dir.join("src"))
         .include(manifest_dir.join("shim"))
         .flag("-fwrapv");
+    for flag in pgo {
+        shim.flag(flag);
+    }
     if jit {
         shim.define("JIT_ENABLED", None);
     }

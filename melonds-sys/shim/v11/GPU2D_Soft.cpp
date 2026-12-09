@@ -20,10 +20,26 @@
 #include "GPU.h"
 #include "GPU3D.h"
 
+#include <stdlib.h>
+
 namespace melonDS::v11
 {
 namespace GPU2D
 {
+// v11: the fast paths (see GPU2D_Soft.h); MDS_NO_V11_FAST2D=1 draws with
+// 1.1's code alone, for comparisons.
+static const bool Fast2D = []() {
+    const char* e = getenv("MDS_NO_V11_FAST2D");
+    return !(e && *e && *e != '0');
+}();
+
+// A 15-bit colour as DrawPixel_Accel stores it: the fork's pre-expanded
+// palette word (GPU::PaletteRGB) without the green bit it takes from bit 15.
+static inline u32 ExpandAccel(u16 color)
+{
+    return ((color & 0x001F) << 1) | (((color & 0x03E0) >> 4) << 8) | (((color & 0x7C00) >> 9) << 16);
+}
+static constexpr u32 kPalAccelMask = ~0x100u;
 SoftRenderer::SoftRenderer(melonDS::GPU& gpu)
     : Renderer2D(), GPU(gpu)
 {
@@ -177,6 +193,12 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
 
     case 1: // regular display
         {
+            if (Fast2D)
+            {
+                // v11: the same 768 words, by the library's copy.
+                memcpy(dst, BGOBJLine, (stride & ~1) * sizeof(u32));
+                break;
+            }
             int i = 0;
             for (; i < (stride & ~1); i+=2)
                 *(u64*)&dst[i] = *(u64*)&BGOBJLine[i];
@@ -563,6 +585,49 @@ void SoftRenderer::DoCapture(u32 line, u32 width)
 #define DoInterleaveSprites(prio) \
     if (true /* v11: always accelerated */) InterleaveSprites<DrawPixel_Accel>(prio); else InterleaveSprites<DrawPixel_Normal>(prio);
 
+// v11: which layers a fast path pushes down when it draws a pixel. The
+// compositing loop reads all three for engine A, never the third for
+// engine B (it overwrites it), and not the second either when the line's
+// colour effects are the identity; a skipped push leaves nothing behind
+// that the loop does not overwrite.
+#define DoFastPush(fn, ...) \
+    do \
+    { \
+        if (CurUnit->Num == 0) fn<true, true>(__VA_ARGS__); \
+        else if (CompositeIdentity) fn<false, false>(__VA_ARGS__); \
+        else fn<true, false>(__VA_ARGS__); \
+    } while (false)
+
+#define DoDrawBG_Text(line, num) \
+    do \
+    { \
+        if (!Fast2D || ((bgCnt[num] & 0x0040) && (CurUnit->BGMosaicSize[0] > 0))) \
+            DoDrawBG(Text, line, num); \
+        else \
+            DoFastPush(DrawBG_Text_Fast, line, num); \
+    } while (false)
+
+#define DoDrawBG_3D() \
+    do \
+    { \
+        if (Fast2D) DrawBG_3D_Fast(); \
+        else DrawBG_3D(); \
+    } while (false)
+
+#define DoSprites(i) \
+    do \
+    { \
+        if (Fast2D) \
+        { \
+            if ((dispCnt & 0x1000) && (SpritePrioOnLine[CurUnit->Num] & (1 << (i)))) \
+                DoFastPush(InterleaveSprites_Fast, 0x40000 | ((i)<<16)); \
+        } \
+        else if ((dispCnt & 0x1000) && NumSprites[CurUnit->Num]) \
+        { \
+            DoInterleaveSprites(0x40000 | ((i)<<16)); \
+        } \
+    } while (false)
+
 template<u32 bgmode>
 void SoftRenderer::DrawScanlineBGMode(u32 line)
 {
@@ -579,7 +644,7 @@ void SoftRenderer::DrawScanlineBGMode(u32 line)
                 else if (bgmode >= 1)
                     DoDrawBG(Affine, line, 3);
                 else
-                    DoDrawBG(Text, line, 3);
+                    DoDrawBG_Text(line, 3);
             }
         }
         if ((bgCnt[2] & 0x3) == i)
@@ -591,14 +656,14 @@ void SoftRenderer::DrawScanlineBGMode(u32 line)
                 else if (bgmode == 4 || bgmode == 2)
                     DoDrawBG(Affine, line, 2);
                 else
-                    DoDrawBG(Text, line, 2);
+                    DoDrawBG_Text(line, 2);
             }
         }
         if ((bgCnt[1] & 0x3) == i)
         {
             if (dispCnt & 0x0200)
             {
-                DoDrawBG(Text, line, 1);
+                DoDrawBG_Text(line, 1);
             }
         }
         if ((bgCnt[0] & 0x3) == i)
@@ -606,15 +671,12 @@ void SoftRenderer::DrawScanlineBGMode(u32 line)
             if (dispCnt & 0x0100)
             {
                 if (!CurUnit->Num && (dispCnt & 0x8))
-                    DrawBG_3D();
+                    DoDrawBG_3D();
                 else
-                    DoDrawBG(Text, line, 0);
+                    DoDrawBG_Text(line, 0);
             }
         }
-        if ((dispCnt & 0x1000) && NumSprites[CurUnit->Num])
-        {
-            DoInterleaveSprites(0x40000 | (i<<16));
-        }
+        DoSprites(i);
 
     }
 }
@@ -637,13 +699,10 @@ void SoftRenderer::DrawScanlineBGMode6(u32 line)
             if (dispCnt & 0x0100)
             {
                 if ((!CurUnit->Num) && (dispCnt & 0x8))
-                    DrawBG_3D();
+                    DoDrawBG_3D();
             }
         }
-        if ((dispCnt & 0x1000) && NumSprites[CurUnit->Num])
-        {
-            DoInterleaveSprites(0x40000 | (i<<16))
-        }
+        DoSprites(i);
     }
 }
 
@@ -659,7 +718,7 @@ void SoftRenderer::DrawScanlineBGMode7(u32 line)
         {
             if (dispCnt & 0x0200)
             {
-                DoDrawBG(Text, line, 1);
+                DoDrawBG_Text(line, 1);
             }
         }
         if ((bgCnt[0] & 0x3) == i)
@@ -667,15 +726,12 @@ void SoftRenderer::DrawScanlineBGMode7(u32 line)
             if (dispCnt & 0x0100)
             {
                 if (!CurUnit->Num && (dispCnt & 0x8))
-                    DrawBG_3D();
+                    DoDrawBG_3D();
                 else
-                    DoDrawBG(Text, line, 0);
+                    DoDrawBG_Text(line, 0);
             }
         }
-        if ((dispCnt & 0x1000) && NumSprites[CurUnit->Num])
-        {
-            DoInterleaveSprites(0x40000 | (i<<16))
-        }
+        DoSprites(i);
     }
 }
 
@@ -711,6 +767,23 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
     else
         memset(WindowMask, 0xFF, 256);
 
+    if (Fast2D)
+    {
+        // Whether ColorComposite returns its first argument for every
+        // pixel this line can give it. That argument is never the 3D
+        // placeholder (the compositing loop hands it the layer under a 3D
+        // pixel instead), so only sprites can force a blend, and only
+        // those drawn semi-transparent or as bitmaps; BLDCNT decides the
+        // rest.
+        u32 blendCnt = CurUnit->BlendCnt;
+        u32 mode = (blendCnt >> 6) & 0x3;
+        bool modesIdle = (mode == 0)
+            || (mode == 1 && (blendCnt & 0x3F00) == 0)
+            || (mode >= 2 && (blendCnt & 0x3F) == 0);
+        CompositeIdentity = modesIdle && (((blendCnt & 0x3F00) == 0) || !SpriteBlendOnLine[CurUnit->Num]);
+        WindowsIdle = !(CurUnit->DispCnt & 0xE000);
+    }
+
     ApplySpriteMosaicX();
     CurBGXMosaicTable = MosaicTable[CurUnit->BGMosaicSize[0]].data();
 
@@ -729,7 +802,9 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
     // color special effects
     // can likely be optimized
 
-    if (!true /* v11: always accelerated */)
+    if (Fast2D)
+        Composite_Fast();
+    else if (!true /* v11: always accelerated */)
     {
         for (int i = 0; i < 256; i++)
         {
@@ -1579,6 +1654,9 @@ void SoftRenderer::DrawSprites(u32 line, Unit* unit)
 {
     CurUnit = unit;
 
+    if (Fast2D && line < 192)
+        return DrawSprites_Fast(line);
+
     if (line == 0)
     {
         // reset those counters here
@@ -2157,6 +2235,782 @@ void SoftRenderer::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos, s
                 xoff++;
                 xpos++;
                 if (!(xoff & 0x7)) pixelsaddr += ((attrib[1] & 0x1000) ? -28 : 28);
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------
+// v11: the fast paths (on unless MDS_NO_V11_FAST2D=1). Ported from the
+// fork's own software 2D renderer (src/GPU2D_Soft.cpp) to 1.1's
+// accelerated, three-layer line. Each one writes the same words 1.1's
+// code above writes; the comments say why where it is not obvious.
+
+// The text BG without mosaic, a tile row at a time: one load fetches the
+// row's pixel indices, a fully transparent row is skipped outright, and
+// an opaque one is walked out of a register instead of through a masked
+// VRAM read per pixel. Colours come from the pre-expanded palette.
+template<bool push2, bool push3>
+void SoftRenderer::DrawBG_Text_Fast(u32 line, u32 bgnum)
+{
+    u16 bgcnt = CurUnit->BGCnt[bgnum];
+
+    u32 tilesetaddr, tilemapaddr;
+    u32 extpal, extpalslot = 0;
+
+    u16 xoff = CurUnit->BGXPos[bgnum];
+    u16 yoff = CurUnit->BGYPos[bgnum] + line;
+
+    if (bgcnt & 0x0040)
+    {
+        // vertical mosaic (a mosaic size of 0 lands here)
+        yoff -= CurUnit->BGMosaicY;
+    }
+
+    u32 widexmask = (bgcnt & 0x4000) ? 0x100 : 0;
+
+    extpal = (CurUnit->DispCnt & 0x40000000);
+    if (extpal) extpalslot = ((bgnum<2) && (bgcnt&0x2000)) ? (2+bgnum) : bgnum;
+
+    u8* bgvram;
+    u32 bgvrammask;
+    CurUnit->GetBGVRAM(bgvram, bgvrammask);
+    const u32* pal32;
+    if (CurUnit->Num)
+    {
+        tilesetaddr = ((bgcnt & 0x003C) << 12);
+        tilemapaddr = ((bgcnt & 0x1F00) << 3);
+
+        pal32 = &GPU.PaletteRGB[0x200];
+    }
+    else
+    {
+        tilesetaddr = ((CurUnit->DispCnt & 0x07000000) >> 8) + ((bgcnt & 0x003C) << 12);
+        tilemapaddr = ((CurUnit->DispCnt & 0x38000000) >> 11) + ((bgcnt & 0x1F00) << 3);
+
+        pal32 = &GPU.PaletteRGB[0];
+    }
+
+    // adjust Y position in tilemap
+    if (bgcnt & 0x8000)
+    {
+        tilemapaddr += ((yoff & 0x1F8) << 3);
+        if (bgcnt & 0x4000)
+            tilemapaddr += ((yoff & 0x100) << 3);
+    }
+    else
+        tilemapaddr += ((yoff & 0xF8) << 3);
+
+    const u32 yrow = yoff & 0x7;
+    const u32 flag = 0x01000000 << bgnum;
+    const u8 winbit = 1 << bgnum;
+    const bool anywin = !WindowsIdle;
+
+    u32* first = BGOBJLine;
+    u32* second = BGOBJLine + 256;
+    u32* third = BGOBJLine + 512;
+
+    if (bgcnt & 0x0080)
+    {
+        // 256-color: a tile row is eight bytes. The tileset base and the
+        // row offset are multiples of eight and the mask is a power of two
+        // less one, so the masked eight-byte load reads exactly the bytes
+        // the per-pixel path's masked reads would.
+        int i = 0;
+        while (i < 256)
+        {
+            u32 xpos = xoff + (u32)i;
+            u32 tx = xpos & 0x7;
+            int len = 8 - (int)tx;
+            if (i + len > 256) len = 256 - i;
+
+            u16 curtile = *(u16*)&bgvram[(tilemapaddr + ((xpos & 0xF8) >> 2) + ((xpos & widexmask) << 3)) & bgvrammask];
+            u32 pixelsaddr = tilesetaddr + ((curtile & 0x03FF) << 6)
+                                         + (((curtile & 0x0800) ? (7-yrow) : yrow) << 3);
+            u64 row;
+            memcpy(&row, &bgvram[pixelsaddr & bgvrammask], 8);
+            if (row == 0)
+            {
+                i += len;
+                continue;
+            }
+            if (curtile & 0x0400) // xflip
+                row = __builtin_bswap64(row);
+
+            const u16* curpal = extpal ? CurUnit->GetBGExtPal(extpalslot, curtile>>12) : nullptr;
+
+            row >>= (tx << 3);
+            for (int k = 0; k < len; k++, row >>= 8)
+            {
+                const int x = i + k;
+                u8 color = (u8)row;
+                bool draw = color && (!anywin || (WindowMask[x] & winbit));
+                u32 nf = (extpal ? ExpandAccel(curpal[color]) : (pal32[color] & kPalAccelMask)) | flag;
+                u32 f0 = first[x];
+                if (push2)
+                {
+                    u32 f1 = second[x];
+                    if (push3) third[x] = draw ? f1 : third[x];
+                    second[x] = draw ? f0 : f1;
+                }
+                first[x] = draw ? nf : f0;
+            }
+            i += len;
+        }
+    }
+    else
+    {
+        // 16-color: a tile row is four bytes of nibbles, low nibble
+        // leftmost; alignment argument as above, in fours.
+        int i = 0;
+        while (i < 256)
+        {
+            u32 xpos = xoff + (u32)i;
+            u32 tx = xpos & 0x7;
+            int len = 8 - (int)tx;
+            if (i + len > 256) len = 256 - i;
+
+            u16 curtile = *(u16*)&bgvram[(tilemapaddr + ((xpos & 0xF8) >> 2) + ((xpos & widexmask) << 3)) & bgvrammask];
+            u32 pixelsaddr = tilesetaddr + ((curtile & 0x03FF) << 5)
+                                         + (((curtile & 0x0800) ? (7-yrow) : yrow) << 2);
+            u32 row;
+            memcpy(&row, &bgvram[pixelsaddr & bgvrammask], 4);
+            if (row == 0)
+            {
+                i += len;
+                continue;
+            }
+            if (curtile & 0x0400) // xflip: reverse the eight nibbles
+            {
+                row = __builtin_bswap32(row);
+                row = ((row & 0x0F0F0F0F) << 4) | ((row >> 4) & 0x0F0F0F0F);
+            }
+
+            const u32* curpal = pal32 + ((curtile & 0xF000) >> 8);
+
+            row >>= (tx << 2);
+            for (int k = 0; k < len; k++, row >>= 4)
+            {
+                const int x = i + k;
+                u8 color = row & 0xF;
+                bool draw = color && (!anywin || (WindowMask[x] & winbit));
+                u32 nf = (curpal[color] & kPalAccelMask) | flag;
+                u32 f0 = first[x];
+                if (push2)
+                {
+                    u32 f1 = second[x];
+                    if (push3) third[x] = draw ? f1 : third[x];
+                    second[x] = draw ? f0 : f1;
+                }
+                first[x] = draw ? nf : f0;
+            }
+            i += len;
+        }
+    }
+}
+
+// The 3D placeholder layer; without windows a plain three-layer shift.
+void SoftRenderer::DrawBG_3D_Fast()
+{
+    if (!WindowsIdle)
+        return DrawBG_3D();
+
+    for (int i = 0; i < 256; i++)
+    {
+        BGOBJLine[i+512] = BGOBJLine[i+256];
+        BGOBJLine[i+256] = BGOBJLine[i];
+        BGOBJLine[i] = 0x40000000; // 3D-layer placeholder
+    }
+}
+
+// InterleaveSprites over the span DrawSprites_Fast found, with the
+// palette pre-expanded. Outside the span the OBJ line holds no opaque
+// pixel, so the priority test there could never pass.
+template<bool push2, bool push3>
+void SoftRenderer::InterleaveSprites_Fast(u32 prio)
+{
+    const u32 num = CurUnit->Num;
+    u32* objLine = OBJLine[num];
+    const u32* pal32 = &GPU.PaletteRGB[num ? 0x300 : 0x100];
+    const u16* extpal = (CurUnit->DispCnt & 0x80000000) ? CurUnit->GetOBJExtPal() : nullptr;
+
+    u32* first = BGOBJLine;
+    u32* second = BGOBJLine + 256;
+    u32* third = BGOBJLine + 512;
+
+    const s32 end = SpriteXMax[num];
+    for (s32 i = SpriteXMin[num]; i < end; i++)
+    {
+        u32 pixel = objLine[i];
+        if ((pixel & 0x70000) != prio) continue;
+        if (!(WindowMask[i] & 0x10))   continue;
+
+        u32 color;
+        if (pixel & 0x8000)
+            color = ExpandAccel(pixel & 0x7FFF);
+        else if (extpal && !(pixel & 0x1000))
+            color = ExpandAccel(extpal[pixel & 0xFFF]);
+        else
+            color = pal32[pixel & 0xFF] & kPalAccelMask;
+
+        if (push2)
+        {
+            if (push3) third[i] = second[i];
+            second[i] = first[i];
+        }
+        first[i] = color | (pixel & 0xFF000000);
+    }
+}
+
+// The compositing loop of DrawScanline_BGOBJ, with BLDCNT and the blend
+// factors read once and ColorComposite inlined; on an identity line
+// (CompositeIdentity) every ColorComposite call is its first argument.
+void SoftRenderer::Composite_Fast()
+{
+    const u32 blendCnt = CurUnit->BlendCnt;
+    const u32 EVA = CurUnit->EVA, EVB = CurUnit->EVB, EVY = CurUnit->EVY;
+    const bool identity = CompositeIdentity;
+
+    // ColorComposite, word for word, on the values above.
+    auto composite = [&](int i, u32 val1, u32 val2) -> u32
+    {
+        if (identity)
+            return val1;
+
+        u32 coloreffect = 0;
+        u32 eva = 0, evb = 0;
+
+        u32 flag1 = val1 >> 24;
+        u32 flag2 = val2 >> 24;
+
+        u32 target2;
+        if      (flag2 & 0x80) target2 = 0x1000;
+        else if (flag2 & 0x40) target2 = 0x0100;
+        else                   target2 = flag2 << 8;
+
+        if ((flag1 & 0x80) && (blendCnt & target2))
+        {
+            coloreffect = 1;
+            if (flag1 & 0x40)
+            {
+                eva = flag1 & 0x1F;
+                evb = 16 - eva;
+            }
+            else
+            {
+                eva = EVA;
+                evb = EVB;
+            }
+        }
+        else if ((flag1 & 0x40) && (blendCnt & target2))
+        {
+            coloreffect = 4;
+        }
+        else
+        {
+            if      (flag1 & 0x80) flag1 = 0x10;
+            else if (flag1 & 0x40) flag1 = 0x01;
+
+            if ((blendCnt & flag1) && (WindowMask[i] & 0x20))
+            {
+                coloreffect = (blendCnt >> 6) & 0x3;
+
+                if (coloreffect == 1)
+                {
+                    if (blendCnt & target2)
+                    {
+                        eva = EVA;
+                        evb = EVB;
+                    }
+                    else
+                        coloreffect = 0;
+                }
+            }
+        }
+
+        switch (coloreffect)
+        {
+        case 0: return val1;
+        case 1: return ColorBlend4(val1, val2, eva, evb);
+        case 2: return ColorBrightnessUp(val1, EVY, 0x8);
+        case 3: return ColorBrightnessDown(val1, EVY, 0x7);
+        case 4: return ColorBlend5(val1, val2);
+        }
+
+        return val1;
+    };
+
+    if (CurUnit->Num == 0 && identity && WindowsIdle && (blendCnt & 0x3F00) == 0)
+    {
+        // The common line: with no second target a 3D pixel on top always
+        // takes the normal/fade branch below, never the 3D-on-bottom one,
+        // and with no window its fade setting is the same for the whole
+        // line. What is left is a select per pixel, which vectorizes.
+        u32 bldcnteffect = (blendCnt >> 6) & 0x3;
+        if (bldcnteffect == 1)    bldcnteffect = 0;
+        if (!(blendCnt & 0x0001)) bldcnteffect = 0;
+        const u32 fade = (bldcnteffect << 24) | (EVY << 8);
+
+        for (int i = 0; i < 256; i++)
+        {
+            u32 val1 = BGOBJLine[i];
+            u32 val2 = BGOBJLine[256+i];
+            bool top3d = ((val1 >> 24) & 0xC0) == 0x40;
+
+            BGOBJLine[i]     = top3d ? val2 : val1;
+            BGOBJLine[256+i] = top3d ? val2 : 0;
+            BGOBJLine[512+i] = top3d ? fade : 0x07000000;
+        }
+    }
+    else if (CurUnit->Num == 0)
+    {
+        const u32 bldcnteffect0 = (blendCnt >> 6) & 0x3;
+        const bool bottomBlend = (blendCnt & 0x01C0) == 0x0140;
+
+        for (int i = 0; i < 256; i++)
+        {
+            u32 val1 = BGOBJLine[i];
+            u32 val2 = BGOBJLine[256+i];
+            u32 val3 = BGOBJLine[512+i];
+
+            u32 flag1 = val1 >> 24;
+            u32 flag2 = val2 >> 24;
+
+            if ((flag1 & 0xC0) == 0x40)
+            {
+                u32 target2;
+                if      (flag2 & 0x80) target2 = 0x1000;
+                else if (flag2 & 0x40) target2 = 0x0100;
+                else                   target2 = flag2 << 8;
+
+                if (blendCnt & target2)
+                {
+                    // 3D on top, blending
+
+                    BGOBJLine[i]     = val2;
+                    BGOBJLine[256+i] = composite(i, val2, val3);
+                    BGOBJLine[512+i] = 0x04000000;
+                }
+                else
+                {
+                    // 3D on top, normal/fade
+
+                    u32 bldcnteffect = bldcnteffect0;
+                    if (bldcnteffect == 1)       bldcnteffect = 0;
+                    if (!(blendCnt & 0x0001))    bldcnteffect = 0;
+                    if (!(WindowMask[i] & 0x20)) bldcnteffect = 0;
+
+                    BGOBJLine[i]     = val2;
+                    BGOBJLine[256+i] = composite(i, val2, val3);
+                    BGOBJLine[512+i] = (bldcnteffect << 24) | (EVY << 8);
+                }
+            }
+            else if (((flag2 & 0xC0) == 0x40) && bottomBlend)
+            {
+                // 3D on bottom, blending
+
+                u32 target1;
+                if      (flag1 & 0x80) target1 = 0x0010;
+                else if (flag1 & 0x40) target1 = 0x0001;
+                else                   target1 = flag1;
+
+                u32 bldcnteffect = bldcnteffect0;
+                if ((flag1 & 0xC0) == 0xC0)
+                {
+                }
+                else if (((blendCnt & target1) && (WindowMask[i] & 0x20)) ||
+                        ((flag1 & 0xC0) == 0x80))
+                {
+                }
+                else
+                    bldcnteffect = 7;
+
+                BGOBJLine[i]     = val1;
+                BGOBJLine[256+i] = composite(i, val1, val3);
+                BGOBJLine[512+i] = (bldcnteffect << 24) | (EVB << 16) | (EVA << 8);
+            }
+            else
+            {
+                // no potential 3D pixel involved
+
+                BGOBJLine[i]     = composite(i, val1, val2);
+                BGOBJLine[256+i] = 0;
+                BGOBJLine[512+i] = 0x07000000;
+            }
+        }
+    }
+    else if (identity)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            BGOBJLine[256+i] = 0;
+            BGOBJLine[512+i] = 0x07000000;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            u32 val1 = BGOBJLine[i];
+            u32 val2 = BGOBJLine[256+i];
+
+            BGOBJLine[i]     = composite(i, val1, val2);
+            BGOBJLine[256+i] = 0;
+            BGOBJLine[512+i] = 0x07000000;
+        }
+    }
+}
+
+static const s32 kSpriteWidth[16] =
+{
+    8, 16, 8, 8,
+    16, 32, 8, 8,
+    32, 32, 16, 8,
+    64, 64, 32, 8
+};
+static const s32 kSpriteHeight[16] =
+{
+    8, 8, 16, 8,
+    16, 8, 32, 8,
+    32, 16, 32, 8,
+    64, 32, 64, 8
+};
+
+// The per-line accept sets for engine `num`, from its OAM half (see
+// SpriteLineMask): the tests DrawSprites makes of every sprite, less the
+// one against the line, turned into the lines that pass it.
+void SoftRenderer::BuildSpriteLineMask(u32 num)
+{
+    memset(SpriteLineMask[num], 0, sizeof(SpriteLineMask[num]));
+
+    const u16* oam = (const u16*)OAMCopy[num];
+
+    for (int sprnum = 0; sprnum < 128; sprnum++)
+    {
+        const u16* attrib = &oam[sprnum*4];
+
+        u32 sizeparam = (attrib[0] >> 14) | ((attrib[1] & 0xC000) >> 12);
+        s32 boundwidth = kSpriteWidth[sizeparam];
+        s32 boundheight = kSpriteHeight[sizeparam];
+
+        if (attrib[0] & 0x0100)
+        {
+            if (attrib[0] & 0x0200)
+            {
+                boundwidth <<= 1;
+                boundheight <<= 1;
+            }
+        }
+        else if (attrib[0] & 0x0200)
+            continue; // disabled
+
+        s32 xpos = (s32)(attrib[1] << 23) >> 23;
+        if (xpos <= -boundwidth)
+            continue;
+
+        u32 prio = (attrib[2] >> 10) & 0x3;
+        u32 ypos = attrib[0] & 0xFF;
+        u64 bit = 1ull << (sprnum & 0x3F);
+        int word = sprnum >> 6;
+        for (s32 l = 0; l < boundheight; l++)
+        {
+            u32 y = (ypos + l) & 0xFF;
+            if (y < 192)
+                SpriteLineMask[num][y][prio][word] |= bit;
+        }
+    }
+
+    SpriteLineMaskValid[num] = true;
+}
+
+// DrawSprite_Normal for tiled sprites, a tile row at a time: one load
+// fetches a row's eight pixels (the row start is a multiple of its size
+// and the mask a power of two less one, so the masked load reads the bytes
+// the per-pixel path's masked reads would), and the pixels come out of a
+// register. Bitmap sprites keep 1.1's path.
+template<bool window>
+void SoftRenderer::DrawSprite_Normal_Fast(u32 num, u32 width, u32 height, s32 xpos, s32 ypos)
+{
+    u16* oam = (u16*)&GPU.OAM[CurUnit->Num ? 0x400 : 0];
+    u16* attrib = &oam[num * 4];
+
+    u32 spritemode = window ? 0 : ((attrib[0] >> 10) & 0x3);
+    if (spritemode == 3)
+        return DrawSprite_Normal<window>(num, width, height, xpos, ypos);
+
+    u32 pixelattr = ((attrib[2] & 0x0C00) << 6) | 0xC0000;
+    u32 tilenum = attrib[2] & 0x03FF;
+
+    if ((attrib[0] & 0x1000) && !window)
+    {
+        // apply Y mosaic
+        pixelattr |= 0x100000;
+    }
+
+    u8* objvram;
+    u32 objvrammask;
+    CurUnit->GetOBJVRAM(objvram, objvrammask);
+
+    u32* objLine = OBJLine[CurUnit->Num];
+    u8* objWindow = OBJWindow[CurUnit->Num];
+
+    // yflip
+    if (attrib[1] & 0x2000)
+        ypos = height-1 - ypos;
+
+    u32 xoff;
+    u32 xend = width;
+    if (xpos >= 0)
+    {
+        xoff = 0;
+        if ((xpos+xend) > 256)
+            xend = 256-xpos;
+    }
+    else
+    {
+        xoff = -xpos;
+        xpos = 0;
+    }
+
+    u32 pixelsaddr = tilenum;
+    if (CurUnit->DispCnt & 0x10)
+    {
+        pixelsaddr <<= ((CurUnit->DispCnt >> 20) & 0x3);
+        pixelsaddr += ((ypos >> 3) * (width >> 3)) << ((attrib[0] & 0x2000) ? 1:0);
+    }
+    else
+    {
+        pixelsaddr += ((ypos >> 3) * 0x20);
+    }
+
+    if (spritemode == 1) pixelattr |= 0x80000000;
+    else                 pixelattr |= 0x10000000;
+
+    const bool xflip = attrib[1] & 0x1000;
+    const u32 transparent = pixelattr & 0x180000;
+    const bool wide = attrib[0] & 0x2000; // 256-color
+    u32 bits;
+    if (wide)
+    {
+        pixelsaddr <<= 5;
+        pixelsaddr += ((ypos & 0x7) << 3);
+        bits = 8;
+
+        if (!window)
+        {
+            if (!(CurUnit->DispCnt & 0x80000000))
+                pixelattr |= 0x1000;
+            else
+                pixelattr |= ((attrib[2] & 0xF000) >> 4);
+        }
+    }
+    else
+    {
+        pixelsaddr <<= 5;
+        pixelsaddr += ((ypos & 0x7) << 2);
+        bits = 4;
+
+        if (!window)
+        {
+            pixelattr |= 0x1000;
+            pixelattr |= ((attrib[2] & 0xF000) >> 8);
+        }
+    }
+    const u32 cmask = (1u << bits) - 1;
+
+    s32 x = xpos;
+    while (xoff < xend)
+    {
+        // The source pixel this screen pixel shows, its tile column and
+        // its place in that column's row; then how many screen pixels in
+        // a row come from the same tile row.
+        u32 sx = xflip ? (width - 1 - xoff) : xoff;
+        u32 px = sx & 0x7;
+        u32 n = xflip ? px + 1 : 8 - px;
+        if (n > xend - xoff) n = xend - xoff;
+
+        u64 row;
+        if (wide)
+            memcpy(&row, &objvram[(pixelsaddr + ((sx >> 3) << 6)) & objvrammask], 8);
+        else
+        {
+            u32 r4;
+            memcpy(&r4, &objvram[(pixelsaddr + ((sx >> 3) << 5)) & objvrammask], 4);
+            row = r4;
+        }
+
+        if (row == 0)
+        {
+            if (!window)
+            {
+                for (u32 k = 0; k < n; k++)
+                    if (objLine[x+k] == 0)
+                        objLine[x+k] = transparent;
+            }
+        }
+        else
+        {
+            for (u32 k = 0; k < n; k++)
+            {
+                u32 p = xflip ? px - k : px + k;
+                u32 color = (u32)(row >> (p * bits)) & cmask;
+
+                if (color)
+                {
+                    if (window) objWindow[x+k] = 1;
+                    else        objLine[x+k] = color | pixelattr;
+                }
+                else if (!window)
+                {
+                    if (objLine[x+k] == 0)
+                        objLine[x+k] = transparent;
+                }
+            }
+        }
+
+        xoff += n;
+        x += n;
+    }
+}
+
+// DrawSprites for lines 0-191: the same sprites, drawn in the same order
+// (BG priority 3 to 0, sprite 127 to 0, as the full scan meets them),
+// walked from the line's accept sets. The OBJ line is cleared only when a
+// sprite is about to draw into it: with none, nothing reads it
+// (InterleaveSprites is skipped and the mosaic pass only rewrites it).
+void SoftRenderer::DrawSprites_Fast(u32 line)
+{
+    if (line == 0)
+    {
+        // reset those counters here
+        // TODO: find out when those are supposed to be reset
+        // it would make sense to reset them at the end of VBlank
+        // however, sprites are rendered one scanline in advance
+        // so they need to be reset a bit earlier
+
+        CurUnit->OBJMosaicY = 0;
+        CurUnit->OBJMosaicYCount = 0;
+    }
+
+    if (CurUnit->Num == 0)
+    {
+        auto objDirty = GPU.VRAMDirty_AOBJ.DeriveState(GPU.VRAMMap_AOBJ, GPU);
+        GPU.MakeVRAMFlat_AOBJCoherent(objDirty);
+    }
+    else
+    {
+        auto objDirty = GPU.VRAMDirty_BOBJ.DeriveState(GPU.VRAMMap_BOBJ, GPU);
+        GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
+    }
+
+    const u32 num = CurUnit->Num;
+    NumSprites[num] = 0;
+    SpritePrioOnLine[num] = 0;
+    SpriteBlendOnLine[num] = false;
+    SpriteXMin[num] = 256;
+    SpriteXMax[num] = 0;
+    memset(OBJWindow[num], 0, 256);
+    if (!(CurUnit->DispCnt & 0x1000)) return;
+
+    u16* oam = (u16*)&GPU.OAM[num ? 0x400 : 0];
+    if (!SpriteLineMaskValid[num] || memcmp(OAMCopy[num], oam, 0x400) != 0)
+    {
+        memcpy(OAMCopy[num], oam, 0x400);
+        BuildSpriteLineMask(num);
+    }
+
+    for (int prio = 3; prio >= 0; prio--)
+    {
+        for (int word = 1; word >= 0; word--)
+        {
+            u64 m = SpriteLineMask[num][line][prio][word];
+            while (m)
+            {
+                int bitnum = 63 - __builtin_clzll(m);
+                m &= ~(1ull << bitnum);
+                int sprnum = (word << 6) + bitnum;
+
+                u16* attrib = &oam[sprnum*4];
+
+                bool iswin = (((attrib[0] >> 10) & 0x3) == 2);
+
+                u32 sprline;
+                if ((attrib[0] & 0x1000) && !iswin)
+                {
+                    // apply Y mosaic
+                    sprline = CurUnit->OBJMosaicY;
+                }
+                else
+                    sprline = line;
+
+                s32 drawwidth;
+                s32 xpos = (s32)(attrib[1] << 23) >> 23;
+
+                if (attrib[0] & 0x0100)
+                {
+                    u32 sizeparam = (attrib[0] >> 14) | ((attrib[1] & 0xC000) >> 12);
+                    s32 width = kSpriteWidth[sizeparam];
+                    s32 height = kSpriteHeight[sizeparam];
+                    s32 boundwidth = width;
+                    s32 boundheight = height;
+
+                    if (attrib[0] & 0x0200)
+                    {
+                        boundwidth <<= 1;
+                        boundheight <<= 1;
+                    }
+
+                    u32 ypos = attrib[0] & 0xFF;
+                    if (((line - ypos) & 0xFF) >= (u32)boundheight)
+                        continue;
+                    ypos = (sprline - ypos) & 0xFF;
+
+                    if (xpos <= -boundwidth)
+                        continue;
+
+                    if (!NumSprites[num])
+                        memset(OBJLine[num], 0, 256*4);
+                    DoDrawSprite(Rotscale, sprnum, boundwidth, boundheight, width, height, xpos, ypos);
+                    drawwidth = boundwidth;
+                }
+                else
+                {
+                    if (attrib[0] & 0x0200)
+                        continue;
+
+                    u32 sizeparam = (attrib[0] >> 14) | ((attrib[1] & 0xC000) >> 12);
+                    s32 width = kSpriteWidth[sizeparam];
+                    s32 height = kSpriteHeight[sizeparam];
+
+                    u32 ypos = attrib[0] & 0xFF;
+                    if (((line - ypos) & 0xFF) >= (u32)height)
+                        continue;
+                    ypos = (sprline - ypos) & 0xFF;
+
+                    if (xpos <= -width)
+                        continue;
+
+                    if (!NumSprites[num])
+                        memset(OBJLine[num], 0, 256*4);
+                    DoDrawSprite(Normal_Fast, sprnum, width, height, xpos, ypos);
+                    drawwidth = width;
+                }
+
+                NumSprites[num]++;
+
+                if (!iswin)
+                {
+                    SpritePrioOnLine[num] |= 1u << ((attrib[2] >> 10) & 0x3);
+                    u32 spritemode = (attrib[0] >> 10) & 0x3;
+                    if (spritemode == 1 || spritemode == 3)
+                        SpriteBlendOnLine[num] = true;
+                    s32 lo = xpos < 0 ? 0 : xpos;
+                    s32 hi = xpos + drawwidth;
+                    if (hi > 256) hi = 256;
+                    if (lo < SpriteXMin[num]) SpriteXMin[num] = lo;
+                    if (hi > SpriteXMax[num]) SpriteXMax[num] = hi;
+                }
             }
         }
     }
