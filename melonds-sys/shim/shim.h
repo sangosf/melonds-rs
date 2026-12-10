@@ -91,6 +91,12 @@ void mds_set_render(MdsNds* nds, int enabled);
 // will display and none of its own 2D. Presentation only, like
 // mds_set_render.
 void mds_set_render_prep(MdsNds* nds, int prep);
+// Which frame a run that ends in vblank hands over: nonzero (the
+// default) the one it just finished, 0 the one before it, a run later
+// (GPU::PresentFinished). Set before the run, and before
+// mds_set_render_prep for a prep run, which draws more of its frame for
+// the later choice. Presentation only, like mds_set_render; not saved.
+void mds_set_present_finished(MdsNds* nds, int on);
 // Whether this build has the JIT at all (1) or only the interpreter (0).
 int mds_jit_built(void);
 // Run the console on the JIT (1, the default where it is built) or the
@@ -173,6 +179,12 @@ void mds_ahead_rewind(MdsNds* nds);
 // Sound channels (bit n = channel n) left out of the audio the frontend
 // reads, and of nothing else: host state, not saved.
 void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);
+// 0: make no audio for the frontend at all (mds_audio_read finds
+// nothing), for a console nobody can ever listen to; nonzero (the
+// default) puts it back, from silence. Only the frontend's sound: the
+// console's work, capture and savestates are the same either way. Host
+// state, not saved.
+void mds_audio_set_host_audio(MdsNds* nds, int enabled);
 // A host tag on the geometry commands the console takes in while tag is
 // nonzero, carried to the polygons they begin; polygons whose tag shares
 // a bit with hidden are left out of what is drawn, and of nothing else.

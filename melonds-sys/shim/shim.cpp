@@ -216,6 +216,11 @@ void mds_set_render_prep(MdsNds* w, int prep)
     gpu.PrepSwapSeen = false;
 }
 
+void mds_set_present_finished(MdsNds* w, int on)
+{
+    w->nds->GPU.PresentFinished = on != 0;
+}
+
 int mds_jit_built(void)
 {
 #ifdef JIT_ENABLED
@@ -282,6 +287,11 @@ void mds_ahead_rewind(MdsNds* w)
 void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
 {
     w->nds->SPU.SetHostMuteMask(mask);
+}
+
+void mds_audio_set_host_audio(MdsNds* w, int enabled)
+{
+    w->nds->SPU.SetHostAudio(enabled != 0);
 }
 
 void mds_set_gx_host_tag(MdsNds* w, uint8_t tag)

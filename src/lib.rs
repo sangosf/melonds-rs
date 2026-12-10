@@ -933,6 +933,16 @@ impl Nds {
         unsafe { melonds_sys::mds_set_render_prep(self.ptr, prep as i32) }
     }
 
+    /// Which frame a run that ends in vblank hands over: on (the default)
+    /// the one it just finished, off the one before it, a run later. For
+    /// a host that holds back a frame it can't vouch for yet: the run
+    /// before was drawn in full, or, as a rollback's prep run, draws in
+    /// full when this is off before [`set_render_prep`](Self::set_render_prep)
+    /// is called. Presentation only; not saved.
+    pub fn set_present_finished(&mut self, on: bool) {
+        unsafe { melonds_sys::mds_set_present_finished(self.ptr, on as i32) }
+    }
+
     /// Whether this console is running on the JIT right now, for a host's
     /// diagnostics (see [`set_jit`](Self::set_jit)).
     pub fn jit_active(&mut self) -> bool {
@@ -1154,6 +1164,18 @@ impl Nds {
     /// [`load_state`](Self::load_state).
     pub fn set_audio_host_mute(&mut self, mask: u16) {
         unsafe { melonds_sys::mds_audio_set_host_mute(self.ptr, mask) }
+    }
+
+    /// Off: make no audio for [`read_audio`](Self::read_audio) at all,
+    /// for a console nobody can ever listen to (a live match's remote
+    /// seat), which saves its sound synthesis. Only the host's sound:
+    /// the console's work, sound capture and savestates are the same
+    /// either way. Turning it either way starts from silence, so key it
+    /// to what the session is, never to who is listening right now.
+    /// Host state, like the mute: not saved, kept across a
+    /// [`load_state`](Self::load_state).
+    pub fn set_host_audio(&mut self, on: bool) {
+        unsafe { melonds_sys::mds_audio_set_host_audio(self.ptr, on as i32) }
     }
 
     /// Tag the geometry commands the console takes in from now on with
