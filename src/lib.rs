@@ -1156,6 +1156,30 @@ impl Nds {
         unsafe { melonds_sys::mds_ahead_rewind(self.ptr) }
     }
 
+    /// The sound output's own state, which a savestate leaves out: the
+    /// band-limited synthesizers the console's samples go through on
+    /// their way to [`read_audio`](Self::read_audio). Keep it with a
+    /// rollback snapshot and [`load_audio_output`](Self::load_audio_output)
+    /// it after the state's load, or the re-run's sound carries on from
+    /// the guessed frames' synthesizers: a decaying offset, a pop.
+    pub fn save_audio_output(&mut self, buf: &mut Vec<u8>) {
+        unsafe {
+            let n = melonds_sys::mds_audio_output_state_size(self.ptr) as usize;
+            buf.resize(n, 0);
+            melonds_sys::mds_audio_output_save(self.ptr, buf.as_mut_ptr());
+        }
+    }
+
+    /// Put back what [`save_audio_output`](Self::save_audio_output)
+    /// kept. Ignored if it is not the size this console's would be.
+    pub fn load_audio_output(&mut self, buf: &[u8]) {
+        unsafe {
+            if buf.len() == melonds_sys::mds_audio_output_state_size(self.ptr) as usize {
+                melonds_sys::mds_audio_output_load(self.ptr, buf.as_ptr());
+            }
+        }
+    }
+
     /// Leave sound channels out of the audio [`read_audio`](Self::read_audio)
     /// gives (bit n = channel n), and out of nothing else: the channels
     /// run, sound capture records and savestates hold just what they

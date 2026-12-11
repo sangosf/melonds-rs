@@ -176,6 +176,9 @@ int mds_audio_read(MdsNds* nds, int16_t* out, int max_frames);
 int mds_audio_queued(MdsNds* nds);
 void mds_ahead_checkpoint(MdsNds* nds);
 void mds_ahead_rewind(MdsNds* nds);
+uint32_t mds_audio_output_state_size(MdsNds* nds);
+void mds_audio_output_save(MdsNds* nds, uint8_t* dst);
+void mds_audio_output_load(MdsNds* nds, const uint8_t* src);
 // Sound channels (bit n = channel n) left out of the audio the frontend
 // reads, and of nothing else: host state, not saved.
 void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);

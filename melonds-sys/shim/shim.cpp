@@ -284,6 +284,21 @@ void mds_ahead_rewind(MdsNds* w)
     w->nds->SPI.GetFirmwareMem()->RewindWrites();
 }
 
+uint32_t mds_audio_output_state_size(MdsNds* w)
+{
+    return w->nds->SPU.OutputStateSize();
+}
+
+void mds_audio_output_save(MdsNds* w, uint8_t* dst)
+{
+    w->nds->SPU.SaveOutputState(dst);
+}
+
+void mds_audio_output_load(MdsNds* w, const uint8_t* src)
+{
+    w->nds->SPU.LoadOutputState(src);
+}
+
 void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
 {
     w->nds->SPU.SetHostMuteMask(mask);
