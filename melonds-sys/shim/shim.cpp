@@ -299,6 +299,41 @@ void mds_audio_output_load(MdsNds* w, const uint8_t* src)
     w->nds->SPU.LoadOutputState(src);
 }
 
+struct MdsSustain
+{
+    melonDS::SPUSustain s;
+};
+
+MdsSustain* mds_sustain_new(void)
+{
+    return new MdsSustain();
+}
+
+void mds_sustain_free(MdsSustain* s)
+{
+    delete s;
+}
+
+void mds_sustain_capture(MdsNds* w, MdsSustain* s)
+{
+    s->s.Capture(w->nds->SPU);
+}
+
+void mds_sustain_render(MdsSustain* s, int16_t* out, int frames)
+{
+    s->s.Render(out, frames);
+}
+
+double mds_sustain_rate(const MdsSustain* s)
+{
+    return s->s.Rate();
+}
+
+uint32_t mds_sustain_held_bytes(const MdsSustain* s)
+{
+    return s->s.HeldBytes();
+}
+
 void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
 {
     w->nds->SPU.SetHostMuteMask(mask);

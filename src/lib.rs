@@ -1180,6 +1180,13 @@ impl Nds {
         }
     }
 
+    /// Take what this console's sound chip would play from here if its
+    /// CPUs stopped: see [`Sustain`]. Into a held one, so a capture per
+    /// frame reuses its buffers.
+    pub fn capture_sustain(&mut self, into: &mut Sustain) {
+        unsafe { melonds_sys::mds_sustain_capture(self.ptr, into.ptr) }
+    }
+
     /// Leave sound channels out of the audio [`read_audio`](Self::read_audio)
     /// gives (bit n = channel n), and out of nothing else: the channels
     /// run, sound capture records and savestates hold just what they
@@ -1412,5 +1419,53 @@ impl Drop for Nds {
         // The host box (a field) drops after this body, so the core is
         // gone before the pointer it held goes stale.
         unsafe { melonds_sys::mds_nds_free(self.ptr) }
+    }
+}
+
+/// A console's sound chip playing on by itself, as a real DS's does when
+/// its CPUs stop: every running channel goes on through its sample (round
+/// its loop, or to the end of a one-shot) at the volume, pan and pitch it
+/// has. [`Nds::capture_sustain`] takes it right after a frame; then
+/// [`render`](Self::render) makes, on any thread, what that console would
+/// sound like from there with its game frozen: the notes sounding go on,
+/// each as its own instrument, at [`rate`](Self::rate) (the console's
+/// [`read_audio`](Nds::read_audio) rate). It holds its own copy of all it
+/// needs, the sample data included.
+pub struct Sustain {
+    ptr: *mut melonds_sys::MdsSustain,
+}
+
+unsafe impl Send for Sustain {}
+
+impl Sustain {
+    pub fn new() -> Self {
+        Self { ptr: unsafe { melonds_sys::mds_sustain_new() } }
+    }
+
+    /// The next `out.len() / 2` stereo frames, interleaved.
+    pub fn render(&mut self, out: &mut [i16]) {
+        unsafe { melonds_sys::mds_sustain_render(self.ptr, out.as_mut_ptr(), (out.len() / 2) as i32) }
+    }
+
+    /// Frames per second [`render`](Self::render) makes.
+    pub fn rate(&self) -> f64 {
+        unsafe { melonds_sys::mds_sustain_rate(self.ptr) }
+    }
+
+    /// Sample data held, in bytes.
+    pub fn held_bytes(&self) -> u32 {
+        unsafe { melonds_sys::mds_sustain_held_bytes(self.ptr) }
+    }
+}
+
+impl Default for Sustain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Sustain {
+    fn drop(&mut self) {
+        unsafe { melonds_sys::mds_sustain_free(self.ptr) }
     }
 }

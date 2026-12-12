@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 typedef struct MdsNds MdsNds;
+typedef struct MdsSustain MdsSustain;
 
 // Wireless + save hooks into the embedder. Any pointer may be null:
 // null MP hooks behave as empty airwaves (sends succeed into the void,
@@ -179,6 +180,12 @@ void mds_ahead_rewind(MdsNds* nds);
 uint32_t mds_audio_output_state_size(MdsNds* nds);
 void mds_audio_output_save(MdsNds* nds, uint8_t* dst);
 void mds_audio_output_load(MdsNds* nds, const uint8_t* src);
+MdsSustain* mds_sustain_new(void);
+void mds_sustain_free(MdsSustain* s);
+void mds_sustain_capture(MdsNds* nds, MdsSustain* s);
+void mds_sustain_render(MdsSustain* s, int16_t* out, int frames);
+double mds_sustain_rate(const MdsSustain* s);
+uint32_t mds_sustain_held_bytes(const MdsSustain* s);
 // Sound channels (bit n = channel n) left out of the audio the frontend
 // reads, and of nothing else: host state, not saved.
 void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);
