@@ -438,6 +438,14 @@ struct DisplayFrames {
     share_written: Option<usize>,
     /// A frame was read back since last asked.
     read_back: bool,
+    /// Fresh frames still to come out (into a buffer or a shared image)
+    /// before the last one is the picture as it is drawn now: one after a
+    /// change of settings (the core lets out only frames drawn with the
+    /// settings it has, once they have settled), four after a dark spell
+    /// (see [`Nds::set_render`]).
+    unsettled: u8,
+    /// Rendering is off ([`Nds::set_render`]).
+    dark: bool,
 }
 
 impl DisplayFrames {
@@ -860,6 +868,9 @@ impl Nds {
             1 | 2 => d.read_back = true,
             _ => {}
         }
+        if matches!(fresh, 1..=3) {
+            d.unsettled = d.unsettled.saturating_sub(1);
+        }
         match fresh {
             // Read into the lent buffer.
             1 => {
@@ -917,6 +928,13 @@ impl Nds {
     /// into VRAM) is bit-identical either way; only the framebuffer
     /// goes stale while off.
     pub fn set_render(&mut self, enabled: bool) {
+        // Back from dark: the last frame is from before it, and so are
+        // the readbacks still in the ring then (up to two), and the first
+        // frame drawn after it is drawn on a 3D scene from before it.
+        if enabled && self.display.dark && self.display.applied.is_some() {
+            self.display.unsettled = 4;
+        }
+        self.display.dark = !enabled;
         unsafe { melonds_sys::mds_set_render(self.ptr, enabled as i32) }
     }
 
@@ -1005,9 +1023,11 @@ impl Nds {
         // change of settings keeps the last frame up until the new ones
         // have settled (the core holds new readbacks back until then).
         if kind == 0 || !ok {
-            self.display = DisplayFrames::default();
+            let dark = self.display.dark;
+            self.display = DisplayFrames { dark, ..DisplayFrames::default() };
         } else {
             self.display.applied = Some(renderer);
+            self.display.unsettled = self.display.unsettled.max(1);
         }
         ok
     }
@@ -1085,6 +1105,13 @@ impl Nds {
         let r = (self.display.share_written.take(), self.display.read_back);
         self.display.read_back = false;
         r
+    }
+
+    /// Whether a frame drawn with the display renderer's present settings
+    /// has come out since they were set: until then the last frame is an
+    /// older one, held up while the new settings settle.
+    pub fn display_settled(&self) -> bool {
+        self.display.unsettled == 0
     }
 
     /// The display renderer's last frame: RGBA8, both screens side by
