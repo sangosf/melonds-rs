@@ -477,8 +477,36 @@ impl DisplayFrames {
 /// What a trap trampoline needs: the handlers, by address, and a way
 /// back to the instance so a handler can be handed one.
 struct TrapTable {
-    handlers: std::collections::HashMap<u32, Box<dyn FnMut(&mut Nds)>>,
+    handlers: std::collections::HashMap<u32, Box<dyn FnMut(&mut Nds)>, AddrHash>,
     ptr: *mut melonds_sys::MdsNds,
+}
+
+/// The trap table's hasher (FxHash's multiply). The keys are a handful
+/// of code addresses the host picked, so SipHash's flood resistance buys
+/// nothing on a lookup that runs at every trapped block. The multiply
+/// spreads the address over the word and the rotate brings its mixed
+/// middle down to the low bits the table indexes by (an aligned
+/// address's own low bits are always 0) and up to the top bits it tags
+/// entries with. Only lookups use it: nothing depends on its order.
+type AddrHash = std::hash::BuildHasherDefault<AddrHasher>;
+
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u32(&mut self, addr: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(addr)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
 }
 
 unsafe extern "C" fn trap_trampoline(userdata: *mut std::ffi::c_void, addr: u32) {
