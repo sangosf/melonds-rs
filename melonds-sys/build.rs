@@ -503,6 +503,12 @@ fn compile_shim(
     for flag in pgo {
         shim.flag(flag);
     }
+    // The Windows SDK's windows.h (pulled in by the GL headers in
+    // shim/v11) defines min and max as macros unless NOMINMAX is set,
+    // which breaks melonDS's std::max calls in ARM.h and NDS.h.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        shim.define("NOMINMAX", None);
+    }
     if jit {
         shim.define("JIT_ENABLED", None);
     }
