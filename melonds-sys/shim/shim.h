@@ -18,6 +18,7 @@ extern "C" {
 
 typedef struct MdsNds MdsNds;
 typedef struct MdsSustain MdsSustain;
+typedef struct MdsStretch MdsStretch;
 
 // Wireless + save hooks into the embedder. Any pointer may be null:
 // null MP hooks behave as empty airwaves (sends succeed into the void,
@@ -186,6 +187,20 @@ void mds_sustain_capture(MdsNds* nds, MdsSustain* s);
 void mds_sustain_render(MdsSustain* s, int16_t* out, int frames);
 double mds_sustain_rate(const MdsSustain* s);
 uint32_t mds_sustain_held_bytes(const MdsSustain* s);
+// A console's sound at another speed, its notes longer or shorter at
+// their own pitch. start: go on from where the console's sound is now (0
+// if it can't). advance: the sound of what it ran since, factor times as
+// long, held for mds_stretch_read; its frames, or -1 if it can't be made
+// (start again).
+MdsStretch* mds_stretch_new(void);
+void mds_stretch_free(MdsStretch* s);
+int mds_stretch_start(MdsNds* nds, MdsStretch* s);
+int mds_stretch_advance(MdsNds* nds, MdsStretch* s, double factor);
+void mds_stretch_read(const MdsStretch* s, int16_t* out);
+void mds_stretch_copy(MdsStretch* to, const MdsStretch* from);
+int mds_stretch_in_step(MdsNds* nds, const MdsStretch* s);
+double mds_stretch_console_behind(MdsNds* nds, const MdsStretch* s);
+void mds_stretch_capture_sustain(MdsNds* nds, const MdsStretch* s, MdsSustain* into);
 // Sound channels (bit n = channel n) left out of the audio the frontend
 // reads, and of nothing else: host state, not saved.
 void mds_audio_set_host_mute(MdsNds* nds, uint16_t mask);

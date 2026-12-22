@@ -1524,3 +1524,83 @@ impl Drop for Sustain {
         unsafe { melonds_sys::mds_sustain_free(self.ptr) }
     }
 }
+
+/// A console's sound at another speed than its game's, as if its music
+/// player ran slower or faster: notes last longer or shorter, each at its
+/// own pitch and in its own waveform. A second sound chip, copied from
+/// the console's by [`start`](Self::start), is given what the console
+/// wrote to its own at the stretched times, so nothing is cut or
+/// repeated. Host only: the console's work and savestates are the same
+/// with it or without.
+///
+/// Its samples are read out of the console it was started on, so every
+/// call takes that console, between its frames.
+pub struct Stretch {
+    ptr: *mut melonds_sys::MdsStretch,
+}
+
+unsafe impl Send for Stretch {}
+
+impl Stretch {
+    pub fn new() -> Self {
+        Self { ptr: unsafe { melonds_sys::mds_stretch_new() } }
+    }
+
+    /// Go on from where `console`'s sound is now. False if its sound
+    /// can't be stretched (sound capture is running).
+    pub fn start(&mut self, console: &mut Nds) -> bool {
+        unsafe { melonds_sys::mds_stretch_start(console.ptr, self.ptr) != 0 }
+    }
+
+    /// The sound of what `console` ran since [`start`](Self::start) or
+    /// the last call, `factor` times as long, onto the end of `out`
+    /// (interleaved stereo). False, with nothing added, if it can't be
+    /// made: start again.
+    pub fn advance(&mut self, console: &mut Nds, factor: f64, out: &mut Vec<i16>) -> bool {
+        unsafe {
+            let frames = melonds_sys::mds_stretch_advance(console.ptr, self.ptr, factor);
+            if frames < 0 {
+                return false;
+            }
+            let at = out.len();
+            out.resize(at + frames as usize * 2, 0);
+            melonds_sys::mds_stretch_read(self.ptr, out[at..].as_mut_ptr());
+            true
+        }
+    }
+
+    /// Every note stands exactly where `console`'s own does: its sound
+    /// can take over again without a jump.
+    pub fn in_step(&self, console: &mut Nds) -> bool {
+        unsafe { melonds_sys::mds_stretch_in_step(console.ptr, self.ptr) != 0 }
+    }
+
+    /// How many frames of its own sound, up to the end of the last tick,
+    /// `console` has yet to hand over ([`Nds::read_audio`] gives it in
+    /// blocks).
+    pub fn console_behind(&self, console: &mut Nds) -> f64 {
+        unsafe { melonds_sys::mds_stretch_console_behind(console.ptr, self.ptr) }
+    }
+
+    /// Become a copy of `from`, for a rollback to come back to.
+    pub fn copy_from(&mut self, from: &Stretch) {
+        unsafe { melonds_sys::mds_stretch_copy(self.ptr, from.ptr) }
+    }
+
+    /// [`Nds::capture_sustain`], from the end of the last tick made here.
+    pub fn capture_sustain(&self, console: &mut Nds, into: &mut Sustain) {
+        unsafe { melonds_sys::mds_stretch_capture_sustain(console.ptr, self.ptr, into.ptr) }
+    }
+}
+
+impl Default for Stretch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        unsafe { melonds_sys::mds_stretch_free(self.ptr) }
+    }
+}

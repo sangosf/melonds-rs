@@ -334,6 +334,60 @@ uint32_t mds_sustain_held_bytes(const MdsSustain* s)
     return s->s.HeldBytes();
 }
 
+struct MdsStretch
+{
+    melonDS::SPUStretch s;
+    std::vector<melonDS::s16> made;
+};
+
+MdsStretch* mds_stretch_new(void)
+{
+    return new MdsStretch();
+}
+
+void mds_stretch_free(MdsStretch* s)
+{
+    delete s;
+}
+
+int mds_stretch_start(MdsNds* w, MdsStretch* s)
+{
+    return s->s.Start(w->nds->SPU) ? 1 : 0;
+}
+
+int mds_stretch_advance(MdsNds* w, MdsStretch* s, double factor)
+{
+    s->made.clear();
+    if (!s->s.Advance(w->nds->SPU, factor, s->made))
+        return -1;
+    return (int) (s->made.size() / 2);
+}
+
+void mds_stretch_read(const MdsStretch* s, int16_t* out)
+{
+    std::memcpy(out, s->made.data(), s->made.size() * sizeof(melonDS::s16));
+}
+
+void mds_stretch_copy(MdsStretch* to, const MdsStretch* from)
+{
+    to->s.CopyFrom(from->s);
+}
+
+int mds_stretch_in_step(MdsNds* w, const MdsStretch* s)
+{
+    return s->s.InStep(w->nds->SPU) ? 1 : 0;
+}
+
+double mds_stretch_console_behind(MdsNds* w, const MdsStretch* s)
+{
+    return s->s.ConsoleBehind(w->nds->SPU);
+}
+
+void mds_stretch_capture_sustain(MdsNds* w, const MdsStretch* s, MdsSustain* into)
+{
+    into->s.Capture(s->s, w->nds->SPU);
+}
+
 void mds_audio_set_host_mute(MdsNds* w, uint16_t mask)
 {
     w->nds->SPU.SetHostMuteMask(mask);
