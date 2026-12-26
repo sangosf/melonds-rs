@@ -818,6 +818,21 @@ void early_share(void* ctx, int buffer)
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
 }
 
+// Forget the readbacks still queued: a frame has gone into a shared image
+// since, so each is older than what is shown. Left in the ring, the next
+// frame read back (the size shown changed) would bring one out first:
+// a picture from the last time frames were read back, the white screens a
+// game starts with even.
+void drop_readbacks(MdsDisplay& d)
+{
+    for (int i = 0; i < MdsDisplay::kRing; i++)
+        if (d.fence[i])
+        {
+            glDeleteSync(d.fence[i]);
+            d.fence[i] = nullptr;
+        }
+}
+
 // Queue the frame just drawn for readback, then take the newest one the
 // GPU has finished. Nothing here waits for the GPU unless the ring is
 // full, so the picture shown is usually the previous frame's: the GPU
@@ -842,6 +857,7 @@ void read_back(MdsNds* w, MdsDisplay& d)
             ++d.drawn;
             timed_wait(d, f);
             glDeleteSync(f);
+            drop_readbacks(d);
             d.share_written = d.early_slot;
             d.share_target = -1;
             d.fresh = 3;
@@ -861,7 +877,10 @@ void read_back(MdsNds* w, MdsDisplay& d)
     const size_t size = size_t(sw) * sh * 4 * 2;
     // Into a shared image when the host gave one that fits: no readback.
     if (share_write(d, read_tex, out, gap))
+    {
+        drop_readbacks(d);
         return;
+    }
     if (!d.pbo[0])
         glGenBuffers(MdsDisplay::kRing, d.pbo);
 
